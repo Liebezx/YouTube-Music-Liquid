@@ -1,0 +1,51 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "YouTube Music",
+  "version": "7.6.2",
+  "identifier": "app.ytmusic.desktop",
+  "build": {
+    "frontendDist": "../src",
+    "devUrl": "https://music.youtube.com"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": false,
+    "targets": "all",
+    "publisher": "Liebezx",
+    "copyright": "Copyright © 2026 xzelleiv. Original work by Henix.",
+    "licenseFile": "../LICENSE",
+    "resources": {
+      "../LICENSE": "LICENSE",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installerHooks": "nsis/installer-hooks.nsh"
+      },
+      "wix": {
+        "fragmentPaths": [
+          "wix/app-identity.wxs"
+        ],
+        "componentGroupRefs": [
+          "AppUserModelIdentityComponents"
+        ]
+      }
+    }
+  }
+}

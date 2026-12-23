@@ -1,0 +1,14 @@
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+target/
+.env*
+*.pfx
+*.pem
+*.key
+*.exe
+*.zip
+*.log
+*.db
+*.sqlite
+.vscode/

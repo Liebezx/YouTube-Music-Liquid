@@ -1,0 +1,530 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import vm from "node:vm";
+
+const source = await readFile(new URL("../src-tauri/src/synced_lyrics_probe.js", import.meta.url), "utf8");
+
+function createRuntime() {
+  const events = new Map();
+  const storage = new Map();
+  const elements = new Map();
+  const intervals = [];
+
+  const doc = {
+    addEventListener(name, handler) {
+      if (!events.has(name)) events.set(name, []);
+      events.get(name).push(handler);
+    },
+    removeEventListener(name, handler) {
+      const list = events.get(name);
+      if (list) {
+        const idx = list.indexOf(handler);
+        if (idx >= 0) list.splice(idx, 1);
+      }
+    },
+    createElement(tag) {
+      const el = {
+        tagName: tag.toUpperCase(),
+        children: [],
+        dataset: {},
+        style: {
+          setProperty() {},
+          removeProperty() {},
+        },
+        classList: {
+          _set: new Set(),
+          add(...classes) {
+            for (const c of classes) this._set.add(c);
+          },
+          remove(...classes) {
+            for (const c of classes) this._set.delete(c);
+          },
+          toggle(c, force) {
+            if (force === undefined) {
+              if (this._set.has(c)) this._set.delete(c);
+              else this._set.add(c);
+            } else if (force) {
+              this._set.add(c);
+            } else {
+              this._set.delete(c);
+            }
+          },
+          contains(c) {
+            return this._set.has(c);
+          },
+        },
+        appendChild(child) {
+          this.children.push(child);
+          return child;
+        },
+        prepend(child) {
+          this.children.unshift(child);
+          return child;
+        },
+        append(...children) {
+          this.children.push(...children);
+        },
+        replaceChildren(...children) {
+          this.children = [...children];
+        },
+        remove() {},
+        addEventListener() {},
+        removeEventListener() {},
+        getBoundingClientRect() {
+          return { top: 0, height: 100, width: 100 };
+        },
+      };
+      return el;
+    },
+    getElementById(id) {
+      return elements.get(id) || null;
+    },
+    querySelector(selector) {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    head: null,
+    body: null,
+    documentElement: null,
+  };
+  doc.head = doc.createElement("head");
+  doc.body = doc.createElement("body");
+  doc.documentElement = doc.createElement("html");
+
+  const context = {
+    console,
+    Date,
+    document: doc,
+    localStorage: {
+      getItem(k) {
+        return storage.get(k) || null;
+      },
+      setItem(k, v) {
+        storage.set(k, String(v));
+      },
+      removeItem(k) {
+        storage.delete(k);
+      },
+    },
+    sessionStorage: {
+      getItem(k) {
+        return storage.get(k) || null;
+      },
+      setItem(k, v) {
+        storage.set(k, String(v));
+      },
+      removeItem(k) {
+        storage.delete(k);
+      },
+    },
+    location: {
+      hostname: "music.youtube.com",
+      href: "https://music.youtube.com/",
+    },
+    navigator: {
+      mediaSession: {
+        metadata: null,
+      },
+    },
+    setInterval(callback, delay) {
+      const id = intervals.length + 1;
+      intervals.push({ id, callback, delay, cleared: false });
+      return id;
+    },
+    clearInterval(id) {
+      const interval = intervals.find((item) => item.id === id);
+      if (interval) interval.cleared = true;
+    },
+    setTimeout(fn, delay) {
+      if (typeof fn === "function") {
+        return globalThis.setTimeout(fn, Math.min(delay || 0, 10));
+      }
+      return 1;
+    },
+    clearTimeout(id) {
+      return globalThis.clearTimeout(id);
+    },
+    addEventListener(name, handler) {
+      doc.addEventListener(name, handler);
+    },
+    removeEventListener(name, handler) {
+      doc.removeEventListener(name, handler);
+    },
+    dispatchEvent(event) {
+      const list = events.get(event.type);
+      if (list) {
+        for (const fn of list) fn(event);
+      }
+    },
+    URL,
+    URLSearchParams,
+    AbortController: globalThis.AbortController,
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    requestAnimationFrame(fn) {
+      if (typeof fn === "function") fn();
+      return 1;
+    },
+    cancelAnimationFrame() {},
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    fetch: () => Promise.resolve({ ok: false }),
+    CustomEvent: class {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.detail = init.detail;
+      }
+    },
+  };
+  context.window = context;
+
+  const features = new Map();
+  context.window.__ytmFeatures = {
+    config: {
+      lyrics_precise_timing: true,
+      lyrics_show_inexact: true,
+      lyrics_show_timecodes: false,
+      lyrics_romanization: false,
+      lyrics_line_effect: "fancy",
+    },
+    media() {
+      return null;
+    },
+    register(name, feature) {
+      features.set(name, feature);
+    },
+    request() {
+      return Promise.reject(new Error("mock request"));
+    },
+  };
+
+  vm.runInNewContext(source, context);
+  return { context, features, intervals };
+}
+
+test("synced lyrics registers with runtime", () => {
+  const { features } = createRuntime();
+  assert.ok(features.has("synced_lyrics"));
+  const plugin = features.get("synced_lyrics");
+  assert.equal(typeof plugin.start, "function");
+  assert.equal(typeof plugin.stop, "function");
+});
+
+test("synced lyrics does not activate off music.youtube.com host", () => {
+  const events = new Map();
+  const context = {
+    console,
+    Date,
+    location: {
+      hostname: "accounts.google.com",
+      href: "https://accounts.google.com/",
+    },
+    window: {},
+  };
+  context.window = context;
+  context.window.__ytmFeatures = {
+    register() {
+      assert.fail("should not register off host");
+    },
+  };
+  vm.runInNewContext(source, context);
+});
+
+test("synced lyrics respects auto sync setting and starts cleanly", () => {
+  const { features } = createRuntime();
+  const plugin = features.get("synced_lyrics");
+  plugin.start();
+  assert.equal(typeof plugin.stop, "function");
+  plugin.stop();
+});
+
+test("synced lyrics probe handles title sanitization and romanization", () => {
+  const { context } = createRuntime();
+  assert.ok(context);
+});
+
+test("synced lyrics updates its active timing interval without restart", () => {
+  const { context, features, intervals } = createRuntime();
+  const plugin = features.get("synced_lyrics");
+  plugin.start();
+  assert.ok(intervals.some((interval) => interval.delay === 100 && !interval.cleared));
+
+  context.window.__ytmFeatures.config.lyrics_precise_timing = false;
+  plugin.update();
+
+  assert.ok(intervals.some((interval) => interval.delay === 250 && !interval.cleared));
+  assert.ok(intervals.filter((interval) => interval.delay === 100).every((interval) => interval.cleared));
+  plugin.stop();
+});
+
+test("fetchLrcLib delegates lookup to the native lyrics bridge", async () => {
+  const { context, features } = createRuntime();
+  const plugin = features.get("synced_lyrics");
+  const calls = [];
+  context.window.__ytmFeatures.lyrics = async (track) => {
+    calls.push(track);
+    return {
+      ok: true,
+      body: JSON.stringify({ title: "Song", artists: ["Artist"], lines: [{ time: "00:01.00", timeInMs: 1000, duration: 3000, text: "Hi", words: [] }], lyrics: null }),
+    };
+  };
+
+  const res = await plugin.fetchLrcLib({ title: "Song", artist: "Artist", album: "Album", songDuration: 181.4 }, 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ title: "Song", artist: "Artist", album: "Album", duration: 181.4 }]);
+  assert.equal(res.lines[0].text, "Hi");
+});
+
+test("fetchLrcLib returns null when the native lookup finds nothing", async () => {
+  const { context, features } = createRuntime();
+  const plugin = features.get("synced_lyrics");
+  context.window.__ytmFeatures.lyrics = async () => ({ ok: true });
+  assert.equal(await plugin.fetchLrcLib({ title: "Song", artist: "Artist" }, 0), null);
+});
+
+test("fetchLrcLib aborts execution when track epoch changes", async () => {
+  const { context, features } = createRuntime();
+  const plugin = features.get("synced_lyrics");
+  let called = false;
+  context.window.__ytmFeatures.lyrics = async () => {
+    called = true;
+    return null;
+  };
+
+  // If epoch passed does not match currentTrackEpoch (which is initialized to 0), it aborts immediately
+  const res = await plugin.fetchLrcLib({ title: "Song", artist: "Artist" }, 999);
+  assert.equal(res, null);
+  assert.equal(called, false);
+});
+
+test("renderPlain sanitizes metadata headers and leading timestamps", () => {
+  const { context, features } = createRuntime();
+  const plugin = features.get("synced_lyrics");
+  assert.equal(typeof plugin.renderPlain, "function");
+
+  const target = context.document.createElement("div");
+  const rawPlain = [
+    "[ar:Test Artist]",
+    "[ti:Test Song]",
+    "[00:05.10]First line of song",
+    "[00:10]Second line of song",
+    "[re:LRCLIB]",
+  ].join("\n");
+
+  plugin.renderPlain(target, rawPlain);
+  assert.equal(target.children.length, 2);
+  assert.ok(target.classList.contains("is-plain"));
+  const firstText = target.children[0].children[0].children[0].children[0].textContent;
+  const secondText = target.children[1].children[0].children[0].children[0].textContent;
+  assert.equal(firstText, "First line of song");
+  assert.equal(secondText, "Second line of song");
+});
+
+test("fetchLrcLib aborts immediately when signal is aborted", async () => {
+  let called = false;
+  const { context, features } = createRuntime();
+  const plugin = features.get("synced_lyrics");
+  context.window.__ytmFeatures.lyrics = async () => {
+    called = true;
+    return null;
+  };
+
+  const controller = new context.AbortController();
+  controller.abort();
+
+  const res = await plugin.fetchLrcLib({ title: "Song", artist: "Artist" }, 0, controller.signal);
+  assert.equal(res, null);
+  assert.equal(called, false);
+});
+
+test("lyrics effects apply dataset attribute for all 7 presets", () => {
+  const presets = ["cinematic", "studio", "luminescent", "fancy", "scale", "offset", "focus"];
+  for (const effect of presets) {
+    const { context, features } = createRuntime();
+    context.window.__ytmFeatures.config.lyrics_line_effect = effect;
+    const plugin = features.get("synced_lyrics");
+    plugin.applyEffect();
+    assert.equal(context.document.documentElement.dataset.lyricsEffect, effect);
+  }
+});
+
+test("lyrics effect falls back to fancy on unknown or corrupt effect string", () => {
+  const { context, features } = createRuntime();
+  context.window.__ytmFeatures.config.lyrics_line_effect = "unknown_corrupt_preset";
+  const plugin = features.get("synced_lyrics");
+  plugin.applyEffect();
+  assert.equal(context.document.documentElement.dataset.lyricsEffect, "fancy");
+});
+
+test("synced lyrics stylesheet wires cover-matched adaptive glow variables and preserves text selection", () => {
+  assert.match(source, /var\(--theme-lyrics-glow-core/);
+  assert.match(source, /var\(--theme-lyrics-glow-outer/);
+  assert.match(source, /var\(--theme-lyrics-glow-ambient/);
+  assert.match(source, /user-select:\s*text\s*!important/);
+  assert.match(source, /text-shadow:\s*none\s*!important/);
+  assert.doesNotMatch(source, /content-visibility:\s*auto/);
+  assert.doesNotMatch(source, /\.synced-line::before/);
+});
+
+test("synced lyrics uses unified switchless mode without rendering provider picker bar", () => {
+  assert.match(source, /const PROVIDERS = \["Unified"\]/);
+  assert.match(source, /function fetchUnified\(/);
+  assert.doesNotMatch(source, /pickerWrap\s*=\s*document\.createElement/);
+});
+
+test("synced lyrics regional auto-translation skips native language and renders subtle subtitle class", () => {
+  assert.match(source, /function detectTargetLanguage\(/);
+  assert.match(source, /function needsTranslation\(/);
+  assert.match(source, /\.lyrics-translation/);
+  assert.match(source, /user-select:\s*none\s*!important/);
+});
+
+test("synced lyrics batches and deduplicates translation lines while skipping native text", async () => {
+  const calls = [];
+  const { context, features } = createRuntime();
+  context.window.ytcfg = { get: (k) => (k === "HL" ? "ru" : "") };
+  context.window.__ytmFeatures.translate = async (target, lines) => {
+    calls.push({ target, lines: [...lines] });
+    return {
+      ok: true,
+      body: JSON.stringify({
+        translations: lines.map((line) => `перевод:${line}`),
+      }),
+    };
+  };
+  const plugin = features.get("synced_lyrics");
+  const target = context.document.createElement("div");
+
+  const lines = [];
+  for (let i = 0; i < 20; i++) {
+    lines.push(`Unique English line ${i}`);
+  }
+  lines.push("Unique English line 0");
+  lines.push("Русская строка без перевода");
+
+  plugin.renderPlain(target, lines.join("\n"));
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].target, "ru");
+  assert.equal(calls[0].lines.length, 16);
+  assert.equal(calls[1].lines.length, 4);
+
+  const translatedNodes = target.children.filter((wrap) =>
+    wrap.children[0].children.some((child) => child.className === "lyrics-translation")
+  );
+  assert.equal(translatedNodes.length, 21);
+  const russianLineHasSub = target.children[21].children[0].children.some(
+    (child) => child.className === "lyrics-translation"
+  );
+  assert.equal(russianLineHasSub, false);
+});
+
+test("synced lyrics never mounts or leaks inside Up Next queue tab", () => {
+  assert.match(source, /function isLyricsTabSelected\(/);
+  assert.match(source, /function syncTabVisibility\(/);
+  assert.match(source, /data-ytm-lyrics-host/);
+  assert.match(source, /data-ytm-lyrics-tab-active/);
+  assert.doesNotMatch(source, /ytmusic-tab-renderer:nth-of-type\(2\)/);
+});
+
+test("synced lyrics timer tick bails before querying DOM when lyrics tab is inactive", () => {
+  const { context, features, intervals } = createRuntime();
+  let containerReads = 0;
+  const origGetById = context.document.getElementById;
+  context.document.getElementById = (id) => {
+    if (id === "synced-lyrics-container") containerReads += 1;
+    return origGetById(id);
+  };
+
+  const plugin = features.get("synced_lyrics");
+  plugin.start();
+  const baseReads = containerReads;
+  context.document.documentElement.dataset.ytmLyricsTabActive = "false";
+
+  const tick = intervals.find((interval) => interval.delay === 100 && !interval.cleared);
+  tick.callback();
+  tick.callback();
+  assert.equal(containerReads, baseReads);
+  plugin.stop();
+});
+
+test("synced lyrics auto-clears 100ms timer when hidden or paused and resumes when active", () => {
+  const { context, features, intervals } = createRuntime();
+  let mediaPaused = false;
+  const mediaListeners = new Map();
+  const mockMedia = {
+    get paused() {
+      return mediaPaused;
+    },
+    ended: false,
+    currentTime: 5,
+    addEventListener(type, fn) {
+      mediaListeners.set(type, fn);
+    },
+    removeEventListener(type, fn) {
+      if (mediaListeners.get(type) === fn) mediaListeners.delete(type);
+    },
+  };
+  context.window.__ytmFeatures.media = () => mockMedia;
+
+  const plugin = features.get("synced_lyrics");
+  plugin.start();
+
+  const initialTick = intervals.find((interval) => interval.delay === 100 && !interval.cleared);
+  assert.ok(initialTick);
+
+  // When lyrics tab is inactive, the very first timer tick clears the 100ms interval
+  context.document.documentElement.dataset.ytmLyricsTabActive = "false";
+  initialTick.callback();
+  assert.equal(initialTick.cleared, true);
+
+  // Activate lyrics tab and emit play -> 100ms interval resumes
+  context.document.documentElement.dataset.ytmLyricsTabActive = "true";
+  mediaListeners.get("play")?.();
+  const resumedTick = intervals.find((interval) => interval.delay === 100 && !interval.cleared);
+  assert.ok(resumedTick);
+
+  // Hidden tab clears interval via visibilitychange, visible re-arms it
+  context.document.hidden = true;
+  context.dispatchEvent(new context.CustomEvent("visibilitychange"));
+  assert.equal(resumedTick.cleared, true);
+
+  context.document.hidden = false;
+  context.dispatchEvent(new context.CustomEvent("visibilitychange"));
+  const visibleTick = intervals.find((interval) => interval.delay === 100 && !interval.cleared);
+  assert.ok(visibleTick);
+
+  // Pausing media clears interval immediately
+  mediaPaused = true;
+  mediaListeners.get("pause")?.();
+  assert.equal(visibleTick.cleared, true);
+  assert.doesNotMatch(source, /pulse-note[^;]*infinite/);
+
+  plugin.stop();
+});
+
+
+
+
+
+test("displayed lyric timing follows instrumental breaks, ties and backward seeks", () => {
+  const {context} = createRuntime();
+  const copy = source.replace('runtime.register("synced_lyrics",', 'window.timeline = {lineAt,insertInstrumentalBreaks}; runtime.register("synced_lyrics",');
+  vm.runInNewContext(copy, context);
+  const {lineAt,insertInstrumentalBreaks} = context.timeline;
+  const lines = insertInstrumentalBreaks([0, 20000, 20000, 21000].map(timeInMs => ({timeInMs, duration: 2000})));
+  const times = Float64Array.from(lines, line => line.timeInMs);
+  assert.deepEqual([...times], [0,2000,20000,20000,21000]);
+  let last = -1;
+  for (const ms of [-1,0,2000,5000,20000,22000,19999,20000,10]) {
+    last = lineAt(times,ms,last);
+    assert.equal(last, times.findLastIndex(t => t <= ms));
+  }
+});

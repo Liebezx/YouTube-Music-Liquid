@@ -1,0 +1,43 @@
+[package]
+name = "yt-music-tauri"
+version = "7.6.2"
+description = "Low-memory YouTube Music desktop wrapper with native ad filtering and Discord Rich Presence support"
+authors = ["xzelleiv", "Henix (Original Creator)"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "yt_music_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.6.3", features = [] }
+
+[dependencies]
+base64 = "0.22.1"
+discord-rich-presence = { git = "https://github.com/vionya/discord-rich-presence", rev = "4311c894bbfcefda0fb682262cdd2098ff82490a" }
+md5 = "0.8.1"
+rand = "0.8.5"
+regex = "1"
+reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "form", "json", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10.9"
+tauri = { version = "2.11.5", features = ["tray-icon", "devtools"] }
+tauri-plugin-global-shortcut = "2.3.2"
+tauri-plugin-notification = "2.4.0"
+tauri-plugin-single-instance = "2.4.4"
+tauri-plugin-window-state = "2.4.1"
+url = "2"
+webview2-com = "0.38.2"
+windows = { version = "0.61.3", features = ["Foundation", "Media", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+windows-numerics = "0.2.0"
+windows-sys = { version = "0.61.2", features = ["Win32_System_Performance", "Win32_Storage_Packaging_Appx"] }
+winreg = "0.56.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
