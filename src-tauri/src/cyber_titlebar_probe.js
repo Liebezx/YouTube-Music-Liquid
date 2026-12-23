@@ -422,26 +422,6 @@
       pointer-events: none !important;
     }
 
-    @media (max-width: 935px) {
-      #layout[player-page-open] ytmusic-player-page {
-        overflow-y: auto !important;
-        overflow-x: hidden !important;
-      }
-      #layout[player-page-open] ytmusic-player-page #main-panel {
-        max-height: clamp(140px, 34vh, 280px) !important;
-        flex: 0 0 auto !important;
-      }
-      #layout[player-page-open] ytmusic-player-page #song-image,
-      #layout[player-page-open] ytmusic-player-page ytmusic-player {
-        max-height: clamp(130px, 32vh, 260px) !important;
-        max-width: min(320px, 78vw) !important;
-        margin: 0 auto !important;
-      }
-      #layout[player-page-open] ytmusic-player-page #side-panel {
-        min-height: clamp(180px, 44vh, 520px) !important;
-      }
-    }
-
     ytmusic-player-page,
     #player-page {
       contain: layout paint !important;
@@ -469,20 +449,80 @@
       --ytmusic-player-page-horizontal-padding: clamp(18px, 2.2vw, 36px) !important;
       --ytmusic-player-page-vertical-padding: clamp(14px, 2vh, 24px) !important;
       --ytmusic-player-page-content-gap: clamp(22px, 2.8vw, 44px) !important;
-      --ytmusic-player-page-side-panel-width: clamp(320px, 41%, 620px) !important;
+
     }
 
-    @media (min-width: 936px) {
-      ytmusic-player-page > .content.ytmusic-player-page,
-      #player-page > .content.ytmusic-player-page {
-        padding: clamp(14px, 2vh, 24px) clamp(12px, 1.3vw, 20px) 0 clamp(22px, 2.6vw, 44px) !important;
-      }
+    /* Let the actual content width (after the guide and padding) decide
+       whether the queue fits beside the artwork. No resize listeners. */
+    :is(#layout, ytmusic-app-layout)[player-page-open] ytmusic-player-page:not([player-fullscreened], [is-mweb-modernization-enabled], :fullscreen) {
+      overflow: hidden !important;
+    }
 
-      ytmusic-player-page #side-panel,
-      #side-panel.side-panel.ytmusic-player-page {
-        margin-left: clamp(22px, 2.8vw, 44px) !important;
-        min-width: clamp(300px, 39%, 620px) !important;
+    [player-page-open] ytmusic-player-page:not([player-fullscreened], [is-mweb-modernization-enabled], :fullscreen) > .content {
+      container: liquid-player / inline-size !important;
+      --panel-gap: clamp(12px, 2.8vw, 44px);
+      --compact-art: min(84cqw, clamp(108px, 32vh, 270px));
+      display: flex !important;
+      flex-flow: row wrap !important;
+      align-content: flex-start !important;
+      align-items: stretch !important;
+      justify-content: center !important;
+      box-sizing: border-box !important;
+      height: 100% !important;
+      min-height: 0 !important;
+      min-width: 0 !important;
+      gap: var(--panel-gap) !important;
+      padding: clamp(8px, 2vh, 24px) clamp(10px, 1.3vw, 20px) 0 clamp(12px, 2.6vw, 44px) !important;
+      overflow-x: hidden !important;
+      overflow-y: auto !important;
+    }
+
+    @container liquid-player (width >= 0px) {
+      #main-panel, #side-panel {
+        box-sizing: border-box !important;
+        min-width: 0 !important;
+        min-height: 0 !important;
+        height: 100% !important;
+        max-height: 100% !important;
+        margin: 0 !important;
       }
+      #main-panel {
+        flex: 1 1 0px !important;
+        width: auto !important;
+        max-width: 100% !important;
+      }
+      #side-panel {
+        flex: 0 0 auto !important;
+        width: clamp(350px, 41%, 620px) !important;
+        max-width: 100% !important;
+        align-self: stretch !important;
+      }
+      #side-panel #tab-renderer {
+        min-height: 0 !important;
+        min-width: 0 !important;
+        max-width: 100% !important;
+        overflow-y: auto !important;
+      }
+      .video-toggle-force-hide #side-panel {
+        width: 100% !important;
+      }
+    }
+    @container liquid-player (width < 640px) {
+      #main-panel ytmusic-player:not([video-mode]):not([video-mode_]):not(.video-mode) {
+        max-height: 100% !important;
+        max-width: 100% !important;
+        margin-inline: auto !important;
+      }
+      #main-panel {
+        flex: 0 0 100% !important;
+        height: var(--compact-art) !important;
+      }
+      #side-panel {
+        width: 100% !important;
+        height: max(260px, calc(100% - var(--compact-art) - var(--panel-gap))) !important;
+        max-height: none !important;
+      }
+      .video-toggle-force-hide #side-panel { height: 100% !important; }
     }
 
     ytmusic-player-page #side-panel,

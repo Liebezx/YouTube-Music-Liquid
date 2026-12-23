@@ -55,6 +55,7 @@ pub fn handle_title(window: &WebviewWindow, title: &str, state: &AppState) {
         "get_app_status" => {
             let status = serde_json::json!({
                 "discord": state.presence.status(),
+                "liquid": crate::liquid_update::status(),
                 "ads_blocked": state.adblock.blocked_requests(),
             });
             let response = FeatureResponse {
@@ -260,6 +261,7 @@ fn handle_action(window: &WebviewWindow, action: &str, state: &AppState) -> Resu
 {ui}
 }}"#)).map_err(|e| e.to_string())?;
         }
+        "refresh_release" => crate::liquid_update::request(app),
         "clear_cache" => {
             controls::clear_cache(app);
         }

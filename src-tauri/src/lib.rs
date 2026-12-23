@@ -4,6 +4,7 @@
 mod adblock;
 mod controls;
 mod feature_bridge;
+mod liquid_update;
 mod lyrics;
 mod notifications;
 mod platform;
@@ -432,10 +433,16 @@ pub fn run() {
                 });
             }
 
+            liquid_update::start(app.handle().clone());
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running YouTube Music");
+        .build(tauri::generate_context!())
+        .expect("error while running YouTube Music")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                liquid_update::on_exit();
+            }
+        });
 }
 
 fn initialization_script(settings: &settings::Settings) -> String {

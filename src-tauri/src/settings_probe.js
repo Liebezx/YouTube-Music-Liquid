@@ -1084,10 +1084,54 @@
   function renderSystem(container) {
     setHTML(container, `
       <h2 style="font-size:20px;margin:0 0 4px 0;color:#fff;">Система и обслуживание</h2>
-      <p style="font-size:12px;color:rgba(255,255,255,0.6);margin:0 0 20px 0;">Очистка кэша и сброс сессии.</p>
+      <p style="font-size:12px;color:rgba(255,255,255,0.6);margin:0 0 20px 0;">Версии, обновления, очистка кэша и сброс сессии.</p>
     `);
     const group = document.createElement("div");
     group.className = "ytm-card-group";
+
+    const release = document.createElement("div");
+    release.className = "ytm-settings-card";
+    setHTML(release, `
+      <div class="ytm-card-details">
+        <div class="ytm-card-name">Автообновление Liquid</div>
+        <div class="ytm-card-summary" data-liquid-versions></div>
+        <div class="ytm-card-summary" data-liquid-state role="status"></div>
+      </div>
+      <button class="ytm-action-btn" type="button" data-liquid-refresh>Проверить</button>
+    `);
+    const button = release.querySelector("[data-liquid-refresh]");
+    const versions = release.querySelector("[data-liquid-versions]");
+    const message = release.querySelector("[data-liquid-state]");
+    let revision = -1;
+    function renderVersion(info) {
+      if (!info || info.revision < revision) return;
+      revision = info.revision;
+      versions.textContent = `Установлена v${APP_VERSION} · GitHub ${info.latest ? "v" + info.latest : "—"}`;
+      message.textContent = info.message || "Автоматическая проверка при запуске и каждые 6 часов.";
+      button.disabled = Boolean(info.busy || info.ready);
+      button.textContent = info.busy ? "Проверка…" : info.ready ? "Готово" : "Проверить";
+    }
+    async function refreshVersion(manual) {
+      try {
+        if (manual) {
+          button.disabled = true;
+          message.textContent = "Проверка GitHub…";
+          await window.__ytmFeatures.triggerAction("refresh_release");
+        }
+        const response = await window.__ytmFeatures.getAppStatus();
+        const info = JSON.parse(response.body).liquid;
+        if (!info) throw new Error();
+        renderVersion(info);
+      } catch {
+        button.disabled = false;
+        message.textContent = "Не удалось получить состояние обновления.";
+      }
+    }
+    renderVersion({ revision: -1 });
+    button.addEventListener("click", () => refreshVersion(true));
+    group.appendChild(release);
+    window.__liquidVersion = renderVersion;
+    refreshVersion(false);
 
     // clear cache
     const cacheCard = document.createElement("div");

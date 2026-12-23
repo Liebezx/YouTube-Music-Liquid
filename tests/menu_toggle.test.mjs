@@ -708,3 +708,12 @@ test("player-page side-panel removes right gutter & scrollbar arrows and smooths
   assert.equal(prevBtn.hidden, true);
   assert.equal(nextBtn.hidden, true);
 });
+
+test("player uses post-guide width and keeps a full queue when stacked or artwork is disabled", () => {
+  assert.match(titlebarSource, /container:\s*liquid-player \/ inline-size/);
+  assert.doesNotMatch(titlebarSource, /--ytmusic-player-page-side-panel-width:\s*clamp/);
+  assert.match(titlebarSource, /@container liquid-player \(width < 640px\)[\s\S]*?#main-panel\s*\{[^}]*flex: 0 0 100%[^}]*\}[\s\S]*?#side-panel\s*\{[^}]*width: 100%/);
+  assert.match(titlebarSource, /\.video-toggle-force-hide #side-panel\s*\{[^}]*width: 100%/);
+  assert.match(titlebarSource, /--panel-gap: clamp\(/);
+  assert.doesNotMatch(titlebarSource, /--panel-gap: var\(--panel-gap\)/);
+});

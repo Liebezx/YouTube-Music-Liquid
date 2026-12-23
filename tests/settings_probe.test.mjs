@@ -296,3 +296,39 @@ test("header actions default off, persist independently and stay local", () => {
   second.set("header_cast",false);
   assert.equal(second.root.attributes.has("data-ytm-cast"),false);
 });
+test("Liquid compares installed and GitHub versions and ignores delayed replies", async () => {
+  const controls = new Map();
+  const ctx = {
+    APP_VERSION: "7.6.4",
+    setHTML() {},
+    document: { createElement() {
+      const element = createMockElement("div");
+      element.querySelector = selector => {
+        if (!controls.has(selector)) controls.set(selector, createMockElement("button"));
+        return controls.get(selector);
+      };
+      return element;
+    }},
+    calls: [],
+  };
+  ctx.window = ctx;
+  ctx.__ytmFeatures = {
+    getAppStatus: async () => ({body: JSON.stringify({liquid:{revision: 2,latest:"7.6.2",message:"Локальная версия новее"}})}),
+    triggerAction: async action => ctx.calls.push(action),
+  };
+  const start = source.indexOf("  function renderSystem(");
+  const end = source.indexOf("  function renderModal(", start);
+  vm.runInNewContext(source.slice(start,end) + "\nrenderSystem(document.createElement('section'));", ctx);
+  await new Promise(resolve => setImmediate(resolve));
+  const labels = controls.get("[data-liquid-versions]");
+  const button = controls.get("[data-liquid-refresh]");
+  assert.equal(labels.textContent, "Установлена v7.6.4 · GitHub v7.6.2");
+  button.click();
+  ctx.__liquidVersion({revision:3, latest:"7.6.5",busy:true,message:"Загрузка"});
+  assert.equal(button.disabled,true);
+  ctx.__liquidVersion({revision:4, latest:"7.6.5",ready:true,message:"Готово"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(ctx.calls,["refresh_release"]);
+  assert.equal(button.textContent,"Готово");
+  assert.equal(labels.textContent,"Установлена v7.6.4 · GitHub v7.6.5");
+});
