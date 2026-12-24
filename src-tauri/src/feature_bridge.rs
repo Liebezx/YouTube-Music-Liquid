@@ -287,7 +287,7 @@ fn handle_action(window: &WebviewWindow, action: &str, state: &AppState) -> Resu
             }
         }
         "reload" => {
-            window.reload().map_err(|error| error.to_string())?;
+            controls::reload_player(window).map_err(|error| error.to_string())?;
         }
         "zoom_in" => {
             controls::set_zoom(app, state, 0.1);

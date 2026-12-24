@@ -1,11 +1,10 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "YouTube Music",
-  "version": "7.6.4",
+  "version": "7.6.5",
   "identifier": "app.ytmusic.desktop",
   "build": {
-    "frontendDist": "../src",
-    "devUrl": "https://music.youtube.com"
+    "frontendDist": "../src"
   },
   "app": {
     "windows": [],

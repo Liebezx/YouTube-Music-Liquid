@@ -251,7 +251,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("player.exe");
         let mirror = dir.path().join("mirror.exe");
-        let old = stable("7.6.3").unwrap();
+        let old = stable("7.6.4").unwrap();
         let (v, image) = verify(&archive, &old).unwrap();
         assert_eq!(v, stable(VERSION).unwrap());
         assert!(verify(&archive, &v).is_err());
@@ -296,4 +296,3 @@ mod tests {
     }
 
 }
-

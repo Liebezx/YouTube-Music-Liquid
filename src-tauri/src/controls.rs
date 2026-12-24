@@ -623,7 +623,7 @@ pub fn handle_tray_action(app: &AppHandle, id: &str, state: &AppState) {
         PREVIOUS_ID | PLAY_PAUSE_ID | NEXT_ID => media_action(app, id),
         RELOAD_ID => {
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.reload();
+                let _ = reload_player(&window);
             }
         }
         ZOOM_IN_ID => set_zoom(app, state, 0.1),
@@ -641,7 +641,7 @@ pub fn handle_tray_action(app: &AppHandle, id: &str, state: &AppState) {
             state.presence.set_enabled(enabled);
             sync_page_features(app, state);
         }
-        DISCORD_STATUS_ID => platform::info("Discord RPC", &state.presence.status()),
+        DISCORD_STATUS_ID => crate::dialogs::info(app, "Discord RPC", &state.presence.status()),
         AD_BLOCK_ID => {
             let mut enabled = false;
             settings::update(&state.settings, |value| {
@@ -654,11 +654,11 @@ pub fn handle_tray_action(app: &AppHandle, id: &str, state: &AppState) {
             state.adblock.set_enabled(enabled);
             eval_main(
                 app,
-                &format!("window.__ytMusicTauriAdBlockEnabled = {enabled}; location.reload();"),
+                &format!("window.__ytMusicTauriAdBlockEnabled = {enabled}; if(window.__liquidReload) window.__liquidReload(); else location.reload();"),
             );
             sync_page_features(app, state);
         }
-        AD_BLOCK_STATUS_ID => platform::info(
+        AD_BLOCK_STATUS_ID => crate::dialogs::info(app,
             "Блокировка рекламы (AdBlock)",
             &format!(
                 "Статус: {}\nЗаблокировано запросов за сессию: {}",
@@ -970,7 +970,7 @@ fn set_startup(app: &AppHandle, state: &AppState, shell: Option<&ShellUi>) {
             if let Some(shell) = shell {
                 let _ = shell.startup.set_checked(!enabled);
             }
-            platform::error("Автозапуск с Windows", &error.to_string());
+            crate::dialogs::info(app, "Автозапуск с Windows", &error.to_string());
         }
     }
 }
@@ -984,7 +984,7 @@ fn set_start_minimized(app: &AppHandle, state: &AppState, shell: Option<&ShellUi
         if let Some(shell) = shell {
             let _ = shell.start_minimized.set_checked(!minimized);
         }
-        platform::error("Автозапуск с Windows", &error.to_string());
+        crate::dialogs::info(app, "Автозапуск с Windows", &error.to_string());
         return;
     }
 
@@ -1021,29 +1021,33 @@ pub fn clear_cache(app: &AppHandle) {
         let reload = window.clone();
         let _ = window.with_webview(move |webview| {
             adblock::clear_cache(webview, move || {
-                let _ = reload.reload();
+                let _ = reload_player(&reload);
             });
         });
     }
 }
 
 pub fn reset_session(app: &AppHandle, state: &AppState) {
-    if !platform::confirm(
+    let handle = app.clone();
+    let state = state.clone();
+    crate::dialogs::confirm(
+        app,
         "Сброс сессии YouTube Music",
         "Вы выйдете из аккаунта YouTube Music и удалите все локальные данные сайта. Продолжить?",
-    ) {
-        return;
-    }
+        move || {
+            state.presence.clear();
+            if let Some(window) = handle.get_webview_window("main") {
+                let _ = window.clear_all_browsing_data();
+                let _ = window.navigate(
+                    "https://music.youtube.com".parse().expect("static YouTube Music URL"),
+                );
+            }
+        },
+    );
+}
 
-    state.presence.clear();
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.clear_all_browsing_data();
-        let _ = window.navigate(
-            "https://music.youtube.com"
-                .parse()
-                .expect("static YouTube Music URL"),
-        );
-    }
+pub(crate) fn reload_player(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    window.eval("if (location.origin === 'https://music.youtube.com' && typeof window.__liquidReload === 'function') window.__liquidReload(); else location.reload();")
 }
 
 fn eval_main(app: &AppHandle, script: &str) {

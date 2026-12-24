@@ -1166,11 +1166,8 @@
     if (btnReload) {
       btnReload.addEventListener("click", (e) => {
         e.stopPropagation();
-        const icon = btnReload.querySelector(".tb-reload-icon");
-        if (icon) icon.classList.add("spinning");
-        setTimeout(() => {
-          window.location.reload();
-        }, 220);
+        if (window.__liquidReload) window.__liquidReload();
+        else window.location.reload();
       });
     }
 

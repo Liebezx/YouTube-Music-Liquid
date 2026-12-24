@@ -137,7 +137,7 @@
       if (key === "+" || code === "Equal" || code === "NumpadAdd") return "zoom_in";
       return null;
     }
-    if (key === "r" || key === "f5") return "reload";
+    if (key === "r" || code === "KeyR" || key === "f5") return "reload";
     if (key === "=" || key === "+" || code === "Equal" || code === "NumpadAdd") return "zoom_in";
     if (key === "-" || code === "Minus" || code === "NumpadSubtract") return "zoom_out";
     if (key === "0" || code === "Digit0" || code === "Numpad0") return "zoom_reset";

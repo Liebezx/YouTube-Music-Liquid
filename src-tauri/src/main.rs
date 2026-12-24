@@ -65,15 +65,6 @@ fn main() {
     if activate_installed_player() {
         return;
     }
-    let mut args = format!(
-        "--autoplay-policy=no-user-gesture-required --user-agent=\"{}\"",
-        yt_music_tauri_lib::DESKTOP_USER_AGENT
-    );
-    if let Ok(extra) = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
-        args.push(' ');
-        args.push_str(&extra);
-    }
-    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
     if !yt_music_tauri_lib::is_packaged() {
         set_windows_app_identity();
     }

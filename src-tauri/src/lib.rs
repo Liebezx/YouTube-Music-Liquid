@@ -3,6 +3,7 @@
 
 mod adblock;
 mod controls;
+mod dialogs;
 mod feature_bridge;
 mod liquid_update;
 mod lyrics;
@@ -36,7 +37,7 @@ use tauri::{Manager, Theme, Url, WebviewUrl, WindowEvent};
 use url_policy::{is_allowed_navigation_url, is_youtube_music_url};
 
 const YOUTUBE_MUSIC_URL: &str = "https://music.youtube.com";
-const ADDITIONAL_BROWSER_ARGS: &str = "--autoplay-policy=no-user-gesture-required --js-flags=--max-old-space-size=1024 --renderer-process-limit=1 --disk-cache-size=268435456 --media-cache-size=33554432 --gpu-rasterization-msaa-sample-count=0 --enable-features=CalculateNativeWinOcclusion,UseEcoQoSForBackgroundProcess,QuickIntensiveTimerThrottlingAfterLoading --disable-features=BackForwardCache,SpareRendererForSitePerProcess,Translate,OptimizationHints,AutofillServerCommunication,CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,LiveCaption,MediaRouter,HardwareMediaKeyHandling,SkiaGraphite,SubresourceFilter,Vulkan,UnsafeWebGPU,msWebOOUI,msPdfOOUI,msSmartScreenProtection,Prerender2,NavigationPredictor,BackgroundSync,PeriodicBackgroundSync,MetricsReporting,HeavyAdIntervention,PrivacySandboxSettings4,TopicsAPI,BrowsingTopics,AttributionReportingCrossAppWeb,InterestGroupStorage,Fledge,AdInterestGroupAPI,FedCm,SafeBrowsingEnhancedProtection,GlobalMediaControls,PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies,AutofillCreditCardUpload,AutofillEnableAccountWalletStorage,PasswordLeakDetection,ReadingMode,LensOverlay,ShowFeaturedTabs,msEdgeShoppingAssist,msEdgeWorkspaces,msEdgeSidebar,msEdgeMiniMenu,msPdfInlineViewer,msEdgeVisualSearch --disable-domain-reliability --disable-background-networking --disable-speech-api --no-pings --disable-component-update --disable-crash-reporter --disable-sync --disable-breakpad --disable-default-apps --disable-extensions --no-default-browser-check --no-first-run --disable-logging --log-level=3";
+const ADDITIONAL_BROWSER_ARGS: &str = "--autoplay-policy=no-user-gesture-required --js-flags=--max-old-space-size=1024 --disk-cache-size=268435456 --media-cache-size=33554432 --gpu-rasterization-msaa-sample-count=0 --enable-features=CalculateNativeWinOcclusion,UseEcoQoSForBackgroundProcess,QuickIntensiveTimerThrottlingAfterLoading --disable-features=BackForwardCache,SpareRendererForSitePerProcess,Translate,OptimizationHints,AutofillServerCommunication,InterestFeedContentSuggestions,LiveCaption,MediaRouter,HardwareMediaKeyHandling,SkiaGraphite,SubresourceFilter,Vulkan,UnsafeWebGPU,msWebOOUI,msPdfOOUI,Prerender2,NavigationPredictor,BackgroundSync,PeriodicBackgroundSync,MetricsReporting,HeavyAdIntervention,PrivacySandboxSettings4,TopicsAPI,BrowsingTopics,AttributionReportingCrossAppWeb,InterestGroupStorage,Fledge,AdInterestGroupAPI,FedCm,SafeBrowsingEnhancedProtection,GlobalMediaControls,PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies,AutofillCreditCardUpload,AutofillEnableAccountWalletStorage,ReadingMode,LensOverlay,ShowFeaturedTabs,msEdgeShoppingAssist,msEdgeWorkspaces,msEdgeSidebar,msEdgeMiniMenu,msPdfInlineViewer,msEdgeVisualSearch --disable-domain-reliability --disable-background-networking --disable-speech-api --no-pings --disable-component-update --disable-crash-reporter --disable-sync --disable-breakpad --disable-default-apps --disable-extensions --no-default-browser-check --no-first-run --disable-logging --log-level=3";
 pub const DESKTOP_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const CYBER_TITLEBAR_SCRIPT: &str = include_str!("cyber_titlebar_probe.js");
@@ -66,6 +67,7 @@ const SPOTIFY_TRANSFER_SCRIPT: &str = include_str!("spotify_transfer_probe.js");
 const PLAYLIST_MANAGER_DATA_SCRIPT: &str = include_str!("playlist_manager_data.js");
 const PLAYLIST_MANAGER_SCRIPT: &str = include_str!("playlist_manager_probe.js");
 const SHORTCUT_HELP_SCRIPT: &str = include_str!("shortcut_help_probe.js");
+const RELOAD_GUARD: &str = include_str!("reload_guard.js");
 const AUTH_RECOVERY_SCRIPT: &str = include_str!("auth_recovery_probe.js");
 const NONSTOP_SCRIPT: &str = include_str!("nonstop_probe.js");
 const TRACK_PROBE_SCRIPT: &str = include_str!("track_probe.js");
@@ -181,7 +183,9 @@ pub fn run() {
                 .with_state_flags(state_flags)
                 .build(),
         )
+        .invoke_handler(tauri::generate_handler![dialogs::liquid_reply])
         .on_window_event(move |window, event| match event {
+            WindowEvent::Destroyed if window.label().starts_with("liquid-dialog-") => dialogs::finish(window.app_handle(),window.label(),"cancel",""),
             WindowEvent::CloseRequested { api, .. }
                 if window.label() == "main"
                     && settings::snapshot(&state_for_window_events.settings).close_to_tray
@@ -241,6 +245,7 @@ pub fn run() {
                 .user_agent(DESKTOP_USER_AGENT)
                 .initialization_script(initialization_script(&initial))
                 .on_navigation(move |url| {
+                    if dialogs::intercept_login(&app_for_navigation,url) { return false; }
                     if url_policy::is_youtube_landing_url(url) {
                         if let Some(window) = app_for_landing.get_webview_window("main") {
                             if let Ok(target) = Url::parse(YOUTUBE_MUSIC_URL) {
@@ -378,7 +383,9 @@ pub fn run() {
             // Start the network request as soon as WebView2 is ready. Register
             // the request filter first, including for the initial navigation.
             let _ = window.set_zoom(initial.zoom.clamp(0.5, 2.0));
+            let dialog_app=app.handle().clone();
             let _ = window.with_webview(move |webview| {
+                dialogs::install(dialog_app,&webview);
                 platform::configure_webview_performance(&webview);
                 #[cfg(windows)]
                 work_units::install(&webview);
@@ -466,6 +473,7 @@ fn initialization_script(settings: &settings::Settings) -> String {
     format!(
         r#"{AUTH_RECOVERY_SCRIPT}
 if (location.origin === "https://music.youtube.com" && window === window.top) {{
+{RELOAD_GUARD}
 {NONSTOP_SCRIPT}
 {ad_block}
 {features}
