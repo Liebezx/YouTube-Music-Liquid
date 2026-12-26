@@ -24,7 +24,8 @@ pub struct Status {
     latest: Option<String>,
     message: &'static str,
     busy: bool,
-    ready: bool,
+    progress: Option<u8>,
+    pub ready: bool,
     revision: u64,
     #[serde(skip)]
     last: Option<Instant>,
@@ -73,6 +74,7 @@ pub fn request(app: &tauri::AppHandle) {
         }
         s.last = Some(Instant::now());
         s.busy = true;
+        s.progress = None;
     }
     let app = app.clone();
     change(&app, |s| s.message = "Проверка GitHub…");
@@ -81,8 +83,9 @@ pub fn request(app: &tauri::AppHandle) {
         change(&app, |s| {
             s.busy = false;
             s.ready = matches!(result, Ok(true));
+            s.progress = s.ready.then_some(100);
             s.message = match result {
-                Ok(true) => "Загружено. Обновление вступит в силу после выхода и запуска плеера.",
+                Ok(true) => "Подпись проверена. Для установки перезапустите плеер.",
                 Ok(false) if s.latest.as_deref() == Some(VERSION) => "Установлена последняя версия.",
                 Ok(false) => "Установленная версия новее релиза на GitHub.",
                 Err(msg) => msg,
@@ -144,7 +147,21 @@ fn fetch(app: &tauri::AppHandle) -> Result<bool> {
     change(app, |s| s.message = "Загрузка и проверка подписи…");
     let url = format!("https://github.com/{REPO}/releases/download/{}/{name}", release.tag_name);
     let body = client.get(url).send().and_then(|r| r.error_for_status()).map_err(|_| NETWORK)?;
-    let zip = read_limited(body, asset.size)?;
+    let mut body = body.take(asset.size + 1);
+    let mut zip = Vec::with_capacity(asset.size as usize);
+    let mut buf = [0u8; 65536];
+    let mut last = 0;
+    loop {
+        let n=body.read(&mut buf).map_err(|_| NETWORK)?;
+        if n==0 {break}
+        zip.extend_from_slice(&buf[..n]);
+        let percent = (100 * zip.len() as u64 / asset.size).min(100) as u8;
+        if percent >= last + 4 {
+            last=percent;
+            change(app,|s| {s.progress=Some(percent);s.message="Загрузка обновления";});
+        }
+    }
+    change(app,|s| {s.progress=None;s.message="Проверка подписи…";});
     if zip.len() as u64 != asset.size || asset.digest.as_ref().is_some_and(|d| *d != format!("sha256:{:x}", Sha256::digest(&zip))) {
         return Err(INVALID);
     }
@@ -251,7 +268,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("player.exe");
         let mirror = dir.path().join("mirror.exe");
-        let old = stable("7.6.4").unwrap();
+        let old = stable("7.6.5").unwrap();
+        assert!(stable(VERSION).unwrap()>old);
         let (v, image) = verify(&archive, &old).unwrap();
         assert_eq!(v, stable(VERSION).unwrap());
         assert!(verify(&archive, &v).is_err());

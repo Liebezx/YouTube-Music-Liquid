@@ -1096,25 +1096,48 @@
         <div class="ytm-card-name">Автообновление Liquid</div>
         <div class="ytm-card-summary" data-liquid-versions></div>
         <div class="ytm-card-summary" data-liquid-state role="status"></div>
+        <progress hidden data-liquid-progress max="100" aria-label="Обновление Liquid"></progress>
       </div>
       <button class="ytm-action-btn" type="button" data-liquid-refresh>Проверить</button>
     `);
     const button = release.querySelector("[data-liquid-refresh]");
     const versions = release.querySelector("[data-liquid-versions]");
     const message = release.querySelector("[data-liquid-state]");
+    const progress = release.querySelector("[data-liquid-progress]");
+    let ready = false;
+    let restarting = false;
+    function showProgress(value, visible) {
+      progress.hidden = !visible;
+      if (Number.isFinite(value)) progress.value = value;
+      else progress.removeAttribute?.("value");
+    }
     let revision = -1;
     function renderVersion(info) {
-      if (!info || info.revision < revision) return;
+      if (restarting || !info || info.revision < revision) return;
       revision = info.revision;
       versions.textContent = `Установлена v${APP_VERSION} · GitHub ${info.latest ? "v" + info.latest : "—"}`;
       message.textContent = info.message || "Автоматическая проверка при запуске и каждые 6 часов.";
-      button.disabled = Boolean(info.busy || info.ready);
-      button.textContent = info.busy ? "Проверка…" : info.ready ? "Готово" : "Проверить";
+      ready = Boolean(info.ready);
+      showProgress(info.progress, info.busy || ready);
+      if(info.busy && Number.isFinite(info.progress)) message.textContent += " · " + info.progress + "%";
+      button.disabled = Boolean(info.busy);
+      button.textContent = info.busy ? "Обновление…" : ready ? "Перезапустить" : "Проверить";
     }
     async function refreshVersion(manual) {
       try {
         if (manual) {
           button.disabled = true;
+          if(ready) {
+            restarting = true;
+            showProgress(null,true);
+            button.textContent = "Установка…";
+            message.textContent = "Установка при выходе · Перезапуск плеера…";
+            await new Promise(resolve=>setTimeout(resolve,220));
+            await window.__ytmFeatures.triggerAction("restart_release");
+            return;
+          }
+          showProgress(null,true);
+          button.textContent = "Проверка…";
           message.textContent = "Проверка GitHub…";
           await window.__ytmFeatures.triggerAction("refresh_release");
         }
@@ -1124,7 +1147,10 @@
         renderVersion(info);
       } catch {
         button.disabled = false;
-        message.textContent = "Не удалось получить состояние обновления.";
+        restarting = false;
+        showProgress(null,false);
+        button.textContent = ready ? "Перезапустить" : "Проверить";
+        message.textContent = ready ? "Для установки закройте плеер через трей." : "Не удалось получить состояние обновления.";
       }
     }
     renderVersion({ revision: -1 });

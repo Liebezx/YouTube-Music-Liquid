@@ -261,6 +261,10 @@ fn handle_action(window: &WebviewWindow, action: &str, state: &AppState) -> Resu
 {ui}
 }}"#)).map_err(|e| e.to_string())?;
         }
+        "restart_release" => {
+            if !crate::liquid_update::status().ready {return Err("Обновление ещё не готово".into());}
+            app.request_restart();
+        }
         "refresh_release" => crate::liquid_update::request(app),
         "clear_cache" => {
             controls::clear_cache(app);

@@ -1,6 +1,6 @@
 [package]
 name = "yt-music-tauri"
-version = "7.6.5"
+version = "7.7.0"
 description = "Low-memory YouTube Music desktop wrapper with native ad filtering and Discord Rich Presence support"
 authors = ["xzelleiv", "Henix (Original Creator)"]
 license = "MIT"

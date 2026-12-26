@@ -491,3 +491,28 @@
     }
   }
 }
+
+/* Skip layout and painting of distant shelves. Retain measured heights on return. */
+@layer ytm-liquid {
+  ytmusic-browse-response ytmusic-carousel-shelf-renderer,
+  ytmusic-browse-response ytmusic-shelf-renderer {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 320px;
+  }
+  [data-liquid-progress] {
+    display:block; width:min(100%,360px); margin-top:9px; height:5px;
+    accent-color:var(--ytmx-accent,#99dbcc); border:0; border-radius:5px;
+    overflow:hidden; background:#ffffff18;
+  }
+  [data-liquid-progress][hidden] { display:none!important }
+  [data-liquid-progress]::-webkit-progress-bar { background:#ffffff18 }
+  [data-liquid-progress]::-webkit-progress-value {
+    background:var(--ytmx-accent,#99dbcc); border-radius:5px; transition:width 120ms ease-out;
+  }
+  [data-liquid-progress]:indeterminate {
+    appearance:none; background:linear-gradient(90deg,transparent,var(--ytmx-accent,#99dbcc),transparent) 0 0/55% 100% no-repeat #ffffff12;
+    animation:liquidChecking 1.2s ease-in-out infinite alternate;
+  }
+  @keyframes liquidChecking {from{background-position:-100% 0}to{background-position:200% 0}}
+  @media(prefers-reduced-motion:reduce){[data-liquid-progress]:indeterminate{animation:none}}
+}

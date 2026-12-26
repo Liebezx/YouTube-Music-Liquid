@@ -300,6 +300,7 @@ test("Liquid compares installed and GitHub versions and ignores delayed replies"
   const controls = new Map();
   const ctx = {
     APP_VERSION: "7.6.4",
+    setTimeout: fn => fn(),
     setHTML() {},
     document: { createElement() {
       const element = createMockElement("div");
@@ -324,11 +325,17 @@ test("Liquid compares installed and GitHub versions and ignores delayed replies"
   const button = controls.get("[data-liquid-refresh]");
   assert.equal(labels.textContent, "Установлена v7.6.4 · GitHub v7.6.2");
   button.click();
-  ctx.__liquidVersion({revision:3, latest:"7.6.5",busy:true,message:"Загрузка"});
+  ctx.__liquidVersion({revision:3, latest:"7.6.5",busy:true,progress:52,message:"Загрузка"});
   assert.equal(button.disabled,true);
+  assert.equal(controls.get("[data-liquid-progress]").value,52);
   ctx.__liquidVersion({revision:4, latest:"7.6.5",ready:true,message:"Готово"});
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(ctx.calls,["refresh_release"]);
-  assert.equal(button.textContent,"Готово");
+  assert.equal(button.textContent,"Перезапустить");
+  assert.equal(button.disabled,false);
   assert.equal(labels.textContent,"Установлена v7.6.4 · GitHub v7.6.5");
+  button.click();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(ctx.calls,["refresh_release","restart_release"]);
+  assert.equal(button.textContent,"Установка…");
 });

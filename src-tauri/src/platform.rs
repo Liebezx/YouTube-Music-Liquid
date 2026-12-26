@@ -568,10 +568,10 @@ pub fn request_efficiency(app: &tauri::AppHandle, level: EfficiencyLevel) {
                 }
                 let (app, level, epoch) = request;
                 apply_efficiency_level(level, Some(epoch));
-                if level == EfficiencyLevel::BackgroundIdle {
-                    // WebView2 can reclaim a long-idle page. Keep recent frames
-                    // resident across quick switches and never evict audio buffers.
-                    match rx.recv_timeout(Duration::from_secs(45)) {
+                if level != EfficiencyLevel::Normal {
+                    // A memory hint only. Never suspend the document or its audio session.
+                    let delay = if level == EfficiencyLevel::BackgroundPlaying { 20 } else { 10 };
+                    match rx.recv_timeout(Duration::from_secs(delay)) {
                         Ok(newer) => {
                             next = Some(newer);
                             continue;
@@ -587,9 +587,7 @@ pub fn request_efficiency(app: &tauri::AppHandle, level: EfficiencyLevel) {
                         if let Some(window) = handle.get_webview_window("main") {
                             let hidden = !window.is_visible().unwrap_or(true)
                                 || window.is_minimized().unwrap_or(false);
-                            let playing = crate::controls::current_track(&handle)
-                                .is_some_and(|track| track.playing);
-                            if hidden && !playing {
+                            if hidden {
                                 let _ = window.with_webview(|wv| set_memory_usage_low(&wv, true));
                             }
                         }
@@ -602,7 +600,7 @@ pub fn request_efficiency(app: &tauri::AppHandle, level: EfficiencyLevel) {
     });
 
     let epoch = BACKGROUND_EFFICIENCY_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-    if level != EfficiencyLevel::BackgroundIdle && MEMORY_LOW_STATE.load(Ordering::Acquire) {
+    if level == EfficiencyLevel::Normal && MEMORY_LOW_STATE.load(Ordering::Acquire) {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.with_webview(|wv| set_memory_usage_low(&wv, false));
         }

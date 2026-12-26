@@ -115,7 +115,11 @@ const SHADOW_PAD: f32 = 0.0;
 const CARD_RADIUS: f32 = 23.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const PROGRESS_TIMER_ID: usize = 1;
-const PROGRESS_TIMER_MS: u32 = 1000;
+const PROGRESS_TIMER_MS: u32 = 120;
+#[path = "tray_lyrics.rs"]
+mod tray_lyrics;
+const TRAY_TRANSLATE: &str = "tray_translate";
+const TRAY_WAVE: &str = "tray_wave";
 const ANIM_TIMER_ID: usize = 2;
 const ANIM_TIMER_MS: u32 = 8;
 
@@ -125,6 +129,7 @@ static POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopupTab {
     Main,
+    General,
     Features,
     System,
 }
@@ -292,8 +297,9 @@ impl PopupTab {
     fn index(self) -> f32 {
         match self {
             PopupTab::Main => 0.0,
-            PopupTab::Features => 1.0,
-            PopupTab::System => 2.0,
+            PopupTab::General => 1.0,
+            PopupTab::Features => 2.0,
+            PopupTab::System => 3.0,
         }
     }
 }
@@ -919,6 +925,8 @@ unsafe fn show_hwnd(hwnd: HWND, data: &mut PopupData) {
     } else {
         None
     };
+    data.active_tab = PopupTab::Main;
+    data.scroll_y = 0.;
     data.shown_at = Some(Instant::now());
     data.open_anim = 1.0;
     data.tab_anim_pos = data.active_tab.index();
@@ -1212,7 +1220,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            if data.active_tab == PopupTab::Features && data.max_scroll > 0.0 {
+            if matches!(data.active_tab, PopupTab::Features | PopupTab::Main)
+                && data.max_scroll > 0.0
+            {
                 let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
                 let next = clamp_scroll(data.scroll_y - delta * 42.0, data.max_scroll);
                 if (next - data.scroll_y).abs() > 0.1 {
@@ -1268,6 +1278,16 @@ unsafe fn execute_action(hwnd: HWND, data: &mut PopupData, action: HitAction) {
         HitAction::SelectTab(tab) => {
             if data.active_tab != tab {
                 data.active_tab = tab;
+                let _ = SetTimer(
+                    Some(hwnd),
+                    PROGRESS_TIMER_ID,
+                    if tab == PopupTab::Main {
+                        PROGRESS_TIMER_MS
+                    } else {
+                        1000
+                    },
+                    None,
+                );
                 data.scroll_y = 0.0;
                 data.hovered = None;
                 data.pressed = None;
@@ -1276,6 +1296,17 @@ unsafe fn execute_action(hwnd: HWND, data: &mut PopupData, action: HitAction) {
             render_hwnd(hwnd, data);
         }
         HitAction::Command(cmd) => {
+            if matches!(cmd, TRAY_TRANSLATE | TRAY_WAVE) {
+                settings::update(&data.state.settings, |s| {
+                    if cmd == TRAY_TRANSLATE {
+                        s.tray_translation = !s.tray_translation
+                    } else {
+                        s.tray_wave = !s.tray_wave
+                    }
+                });
+                render_hwnd(hwnd, data);
+                return;
+            }
             if cmd == GLASS_STYLE_ID {
                 settings::update(&data.state.settings, |s| {
                     s.tray_optics_style = (s.tray_optics_style + 1) % 3
@@ -1405,6 +1436,7 @@ impl D2dFont {
 }
 
 struct FontBank {
+    lyric: D2dFont,
     title: D2dFont,
     sub: D2dFont,
     small_bold: D2dFont,
@@ -1476,6 +1508,7 @@ unsafe fn create_dwrite_font(
 
 unsafe fn build_font_bank(dw: &IDWriteFactory, scale: f32) -> windows::core::Result<FontBank> {
     Ok(FontBank {
+        lyric: create_dwrite_font(dw, (19.0 * scale).round(), DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
         title: create_dwrite_font(
             dw,
             (15.5 * scale).round().max(11.0),
@@ -2675,6 +2708,7 @@ unsafe fn draw_progress_bar(
 }
 
 struct RenderFrame<'a> {
+    sheet: Option<std::sync::Arc<tray_lyrics::Sheet>>,
     active_tab: PopupTab,
     tab_anim_pos: f32,
     open_anim: f32,
@@ -3162,12 +3196,12 @@ unsafe fn render_frame_to_rt(
     // === Section 3: Segmented Tabs with Smooth Sliding Liquid Glass Pill ===
     let tab_y = 172.0;
     let tab_h = 32.0;
-    let tab_w = (inner_w - 6.0) / 3.0;
+    let tab_w = (inner_w - 6.0) / 4.0;
     let travel = (frame.tab_anim_pos - frame.active_tab.index())
         .abs()
         .min(1.);
     let stretch = 7. * (travel * std::f32::consts::PI).sin();
-    let active_tx = pad + 3.0 + tab_w * frame.tab_anim_pos.clamp(0.0, 2.0) - stretch * 0.5;
+    let active_tx = pad + 3.0 + tab_w * frame.tab_anim_pos.clamp(0.0, 3.0) - stretch * 0.5;
     fill_glass_pill(
         g_guard.0,
         (active_tx + c.ox) * scale,
@@ -3181,7 +3215,8 @@ unsafe fn render_frame_to_rt(
         0,
     );
     for (i, (tab, title)) in [
-        (PopupTab::Main, "Главное"),
+        (PopupTab::Main, "Плеер"),
+        (PopupTab::General, "Общие"),
         (PopupTab::Features, "Функции"),
         (PopupTab::System, "Система"),
     ]
@@ -3239,6 +3274,229 @@ unsafe fn render_frame_to_rt(
     };
     match frame.active_tab {
         PopupTab::Main => {
+            let g = g_guard.0;
+            let sheet = frame.sheet.as_deref();
+            data.max_scroll = sheet
+                .filter(|s| !s.timed)
+                .map_or(0., |s| s.lines.len().saturating_sub(1) as f32 * 42.);
+            data.scroll_y = clamp_scroll(data.scroll_y, data.max_scroll);
+            let pos = live_timing.map_or(0., |(_, duration, ratio)| duration as f32 * ratio);
+            let ms = (pos * 1000.) as i64;
+            let idx = sheet.and_then(|s| s.current(ms, data.scroll_y));
+            let playing = track.as_ref().is_some_and(|t| t.playing);
+            let status = match sheet {
+                None => "СЕЙЧАС В ПЛЕЕРЕ",
+                Some(s) if s.loading => "ПОИСК ТЕКСТА",
+                Some(s) if s.lines.is_empty() => "СЕЙЧАС В ПЛЕЕРЕ",
+                Some(s) if !s.timed => "ТЕКСТ  ·  ПРОКРУТКА",
+                _ => "ТЕКСТ ПЕСНИ",
+            };
+            let left = pad + 12.;
+            let width = inner_w - 24.;
+            draw_text(
+                g,
+                status,
+                fonts.small_bold.0,
+                c.r(left, cy, width, 24.),
+                palette.text_secondary,
+                StringAlignmentNear,
+            );
+            if snap.tray_wave {
+                for i in 0..23 {
+                    let x = i as f32;
+                    let v = if playing {
+                        (pos * 4.4 + x * 0.91).sin().abs() * 0.62
+                            + (pos * 2.3 - x * 0.52).cos().abs() * 0.38
+                    } else {
+                        0.07
+                    };
+                    let h = 3. + v * 15.;
+                    let r = c.r(left + width - 91. + x * 4., cy + 12. - h / 2., 2.5, h);
+                    fill_round_rect(
+                        g,
+                        r.X,
+                        r.Y,
+                        r.Width,
+                        r.Height,
+                        c.px(1.2),
+                        with_alpha(palette.accent, 220),
+                    );
+                }
+            }
+            let row = |i: Option<usize>| {
+                sheet
+                    .and_then(|s| s.lines.get(i?))
+                    .map(|l| l.1.as_str())
+                    .unwrap_or("")
+            };
+            let fallback = sheet.map_or(true, |s| s.lines.is_empty());
+            let prev = row(idx.and_then(|i| i.checked_sub(1)));
+            let next = if fallback {
+                ""
+            } else {
+                row(Some(idx.map_or(0, |i| i + 1)))
+            };
+            let focus = if fallback {
+                track.as_ref().map_or("Выберите трек", |t| t.title.as_str())
+            } else if idx.is_none() {
+                "•  •  •"
+            } else {
+                row(idx)
+            };
+            let tr = if fallback {
+                if track.is_none() {
+                    "Музыка появится здесь"
+                } else if sheet.is_some_and(|s| s.loading) {
+                    "Ищем текст…"
+                } else {
+                    "Текст пока недоступен"
+                }
+            } else if snap.tray_translation && idx.is_some() {
+                sheet
+                    .and_then(|s| s.translation.get(idx?))
+                    .and_then(|s| s.as_deref())
+                    .unwrap_or(if sheet.is_some_and(|s| s.translating) {
+                        "Перевод…"
+                    } else {
+                        ""
+                    })
+            } else {
+                ""
+            };
+            let buttons = cy + content_h - 37.;
+            let box_y = cy + 60.;
+            let box_h = (buttons - box_y - 48.).max(60.);
+            draw_text(
+                g,
+                prev,
+                fonts.label.0,
+                c.r(left, cy + 27., width, 26.),
+                palette.text_muted,
+                StringAlignmentNear,
+            );
+            let bg = c.r(pad + 2., box_y, inner_w - 4., box_h);
+            fill_round_rect(
+                g,
+                bg.X,
+                bg.Y,
+                bg.Width,
+                bg.Height,
+                c.px(17.),
+                with_alpha(palette.accent, 31),
+            );
+            let mark = c.r(pad + 3., box_y + box_h * 0.32, 3., box_h * 0.36);
+            fill_round_rect(
+                g,
+                mark.X,
+                mark.Y,
+                mark.Width,
+                mark.Height,
+                c.px(1.5),
+                palette.accent,
+            );
+            let split = if tr.is_empty() { box_h } else { box_h * 0.56 };
+            let wrap = |txt: &str, font: &D2dFont, y: f32, h: f32| {
+                let format = font.for_align(StringAlignmentNear);
+                if !tr.is_empty() {
+                    use windows::Win32::Graphics::DirectWrite::{
+                        DWRITE_PARAGRAPH_ALIGNMENT_FAR, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    };
+                    let _ = format.SetParagraphAlignment(if y == box_y {
+                        DWRITE_PARAGRAPH_ALIGNMENT_FAR
+                    } else {
+                        DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+                    });
+                }
+                let _ = format.SetWordWrapping(
+                    windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_WRAP,
+                );
+                draw_text(
+                    g,
+                    txt,
+                    font,
+                    c.r(left + 5., y, width - 10., h),
+                    if y == box_y {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    },
+                    StringAlignmentNear,
+                );
+                let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            };
+            wrap(focus, &bank.lyric, box_y, split);
+            if !tr.is_empty() {
+                wrap(tr, fonts.label.0, box_y + split + 7., box_h - split - 10.);
+            }
+            draw_text(
+                g,
+                next,
+                fonts.label.0,
+                c.r(left, buttons - 40., width, 29.),
+                palette.text_muted,
+                StringAlignmentNear,
+            );
+            let bw = (inner_w - 12.) / 2.;
+            for (i, (cmd, name, on)) in [
+                (TRAY_TRANSLATE, "Перевод", snap.tray_translation),
+                (TRAY_WAVE, "Визуализация", snap.tray_wave),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = pad + 2. + i as f32 * (bw + 8.);
+                let (hover, pressed) = c.push_hit(x, buttons, bw, 32., HitAction::Command(cmd));
+                let r = c.r(x, buttons, bw, 32.);
+                let fill = if on {
+                    with_alpha(palette.accent, if hover { 80 } else { 51 })
+                } else if hover {
+                    palette.surface_pressed
+                } else {
+                    palette.surface_hover
+                };
+                fill_round_rect(
+                    g,
+                    r.X,
+                    r.Y,
+                    r.Width,
+                    r.Height,
+                    c.px(16.),
+                    if pressed {
+                        palette.accent_pressed
+                    } else {
+                        fill
+                    },
+                );
+                if on {
+                    let dot = c.r(x + 13., buttons + 13., 6., 6.);
+                    fill_round_rect(
+                        g,
+                        dot.X,
+                        dot.Y,
+                        dot.Width,
+                        dot.Height,
+                        c.px(3.),
+                        palette.accent,
+                    );
+                }
+                draw_text(
+                    g,
+                    name,
+                    fonts.tab_active.0,
+                    r,
+                    if pressed {
+                        palette.on_accent
+                    } else if on {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    },
+                    StringAlignmentCenter,
+                );
+            }
+        }
+        PopupTab::General => {
             data.max_scroll = 0.0;
             data.scroll_y = 0.0;
             let row_h = 36.0;
@@ -3842,6 +4100,11 @@ unsafe fn paint_gpu(hwnd: HWND, data: &mut PopupData) {
     let discord_status = data.state.presence.status();
 
     let mut frame = RenderFrame {
+        sheet: if data.active_tab == PopupTab::Main {
+            tray_lyrics::snapshot(&data.app, track.as_ref(), snap.tray_translation)
+        } else {
+            None
+        },
         active_tab: data.active_tab,
         tab_anim_pos: data.tab_anim_pos,
         open_anim: data.open_anim,
@@ -4052,6 +4315,20 @@ mod render_tests {
             };
             BRUSH_CACHE.with(|b| b.borrow_mut().glass = None);
             let mut frame = RenderFrame {
+                sheet: if playing && tab == PopupTab::Main {
+                    Some(std::sync::Arc::new(tray_lyrics::Sheet {
+                        timed: true,
+                        lines: vec![
+                            (0, "Предыдущая строка".into()),
+                            (63000, "Сейчас звучит эта строка".into()),
+                            (70000, "Следующая строка".into()),
+                        ],
+                        translation: vec![None, Some("Пример перевода".into()), None],
+                        ..Default::default()
+                    }))
+                } else {
+                    None
+                },
                 active_tab: tab,
                 tab_anim_pos: tab.index(),
                 open_anim: 1.0,
@@ -4061,7 +4338,10 @@ mod render_tests {
                 pressed: None,
                 scrub_ratio: None,
                 hits: Vec::new(),
-                snap: settings::Settings::default(),
+                snap: settings::Settings {
+                    tray_translation: true,
+                    ..Default::default()
+                },
                 track,
                 track_updated_at: Some(Instant::now()),
                 theme,
@@ -4249,6 +4529,8 @@ mod render_tests {
         let dump_dir = std::env::var_os("YTM_DUMP_PREVIEW_DIR").map(std::path::PathBuf::from);
         for (tab, name, playing) in [
             (PopupTab::Main, "main", false),
+            (PopupTab::Main, "lyrics", true),
+            (PopupTab::General, "general", false),
             (PopupTab::Features, "features", true),
             (PopupTab::System, "system", true),
         ] {
