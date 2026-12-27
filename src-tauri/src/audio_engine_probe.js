@@ -8,8 +8,11 @@
   let media = null;
   let source = null;
   let eqFilters = [];
+  let eqTargets = [];
   let limiter = null;
   let faderGain = null;
+  let adMuteGain = null;
+  let adMuted = false;
 
   function buildGraph() {
     eqFilters = EQ_FREQUENCIES.map((freq, idx) => {
@@ -27,6 +30,10 @@
       return filter;
     });
 
+    // Fresh filters already have zero gain; remember the requested targets,
+    // not their instantaneous values during a smooth automation ramp.
+    eqTargets = EQ_FREQUENCIES.map(() => 0);
+
     limiter = context.createDynamicsCompressor();
     limiter.threshold.value = -0.5;
     limiter.knee.value = 3;
@@ -36,6 +43,10 @@
 
     faderGain = context.createGain();
     faderGain.gain.value = 1;
+    // Ad suppression is independent from crossfade and its scheduled ramps.
+    // Remember a mute request before a graph exists, without activating DSP.
+    adMuteGain = context.createGain();
+    adMuteGain.gain.value = adMuted ? 0 : 1;
 
     let node = source;
     for (const filter of eqFilters) {
@@ -44,7 +55,12 @@
     }
     node.connect(limiter);
     limiter.connect(faderGain);
-    faderGain.connect(context.destination);
+    faderGain.connect(adMuteGain);
+    adMuteGain.connect(context.destination);
+  }
+
+  function resumeContextOnPlay() {
+    if (context?.state === "suspended") context.resume();
   }
 
   function ensure() {
@@ -69,11 +85,14 @@
     }
 
     // handle media switch
-    if (source && media !== current) {
-      try {
-        source.disconnect();
-      } catch {}
-      source = null;
+    if (media && media !== current) {
+      media.removeEventListener?.("play", resumeContextOnPlay);
+      if (source) {
+        try {
+          source.disconnect();
+        } catch {}
+        source = null;
+      }
     }
 
     media = current;
@@ -88,13 +107,7 @@
       source.connect(eqFilters[0]);
     }
 
-    media.addEventListener(
-      "play",
-      () => {
-        if (context?.state === "suspended") context.resume();
-      },
-      { passive: true },
-    );
+    media.addEventListener("play", resumeContextOnPlay, { passive: true });
     if (!media.paused && context?.state === "suspended") context.resume();
     return { context, media, source, faderGain, eqFilters, limiter };
   }
@@ -106,7 +119,11 @@
     const list = Array.isArray(gains) ? gains : [];
     eqFilters.forEach((filter, idx) => {
       const val = typeof list[idx] === "number" ? Math.max(-12, Math.min(12, list[idx])) : 0;
+      // Unchanged settings must not restart an in-flight ramp or enqueue
+      // identical AudioParam automation. A real change keeps the old ramp.
+      if (eqTargets[idx] === val) return;
       filter.gain.setTargetAtTime(val, now, 0.015);
+      eqTargets[idx] = val;
     });
     return true;
   }
@@ -179,6 +196,26 @@
     return true;
   }
 
+  function setAdMuted(muted) {
+    const next = Boolean(muted);
+    if (adMuted === next) return Boolean(adMuteGain);
+    adMuted = next;
+    // HTMLMediaElement is already muted by the ad guard in the non-DSP case.
+    // Never call ensure() here: an ad is not permission to create/resume an
+    // AudioContext, rebind a media source, or replace the crossfade ramp.
+    if (!adMuteGain || !context) return false;
+    adMuteGain.gain.setValueAtTime(next ? 0 : 1, context.currentTime);
+    return true;
+  }
+
+  function diagnosticState() {
+    const state = context?.state;
+    return {
+      graph: Boolean(context && source && faderGain && adMuteGain && eqFilters.length),
+      context: !context ? "none" : ["running", "suspended", "interrupted", "closed"].includes(state) ? state : "unknown",
+    };
+  }
+
   function getFaderGain() {
     return faderGain ? faderGain.gain.value : 1;
   }
@@ -204,6 +241,8 @@
     setEqualizerGains,
     setFaderGain,
     getFaderGain,
+    setAdMuted,
+    diagnosticState,
     setOutput,
     devices,
     EQ_FREQUENCIES,

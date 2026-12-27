@@ -5,6 +5,12 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
 };
 
+// A slightly lower-resolution scene increases blur in DIP while reducing
+// capture/filter work. The texture itself retains the scene's colors/refraction.
+const FIELD_SAMPLE_WIDTH: i32 = 108;
+// Restrict the unblurred desktop showing through the already-blurred surface.
+const SCENE_PLATE_ALPHA: f32 = 0.97;
+
 // Only a reduced, blurred texture lives for the duration of an open popup.
 pub(super) struct Field {
     w: usize,
@@ -12,9 +18,13 @@ pub(super) struct Field {
     pixels: Vec<[f32; 3]>,
 }
 impl Field {
+    pub(super) fn sample_size(width: i32, height: i32) -> (i32, i32) {
+        let w = FIELD_SAMPLE_WIDTH;
+        let h = (height * w / width.max(1)).clamp(32, 256);
+        (w, h)
+    }
     pub(super) unsafe fn read(x: i32, y: i32, width: i32, height: i32) -> Option<Self> {
-        let w = 124;
-        let h = (height * 124 / width.max(1)).clamp(32, 256);
+        let (w, h) = Self::sample_size(width, height);
         let screen = GetDC(None);
         if screen.is_invalid() {
             return None;
@@ -260,7 +270,7 @@ pub(super) unsafe fn plate(
                 let mapped = base / (1. + base / 192.);
                 mapped + (250. - mapped) * rim
             });
-            (rgb, coverage * 0.94)
+            (rgb, coverage * SCENE_PLATE_ALPHA)
         });
         let bmp = bitmap(g.rt, ww, ht, pixels)?;
         cache.glass = Some((key, bmp.clone()));
@@ -323,5 +333,22 @@ pub(super) unsafe fn polish(g: &D2dCanvas<'_>, x: f32, y: f32, w: f32, h: f32, r
             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
             None,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frosted_lens_capture_stays_small_and_translucent() {
+        for (width, height) in [(372, 544), (558, 816), (744, 1088)] {
+            assert_eq!(Field::sample_size(width, height), (108, 157));
+        }
+        let (w, h) = Field::sample_size(372, 544);
+        assert!(w * h < 124 * 181);
+        let pixel = upload_pixels(1, 1, |_, _| ([80.; 3], SCENE_PLATE_ALPHA));
+        assert_eq!(pixel[3], 247);
+        assert!(pixel[3] < 255);
     }
 }

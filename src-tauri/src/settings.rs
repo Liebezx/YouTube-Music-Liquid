@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    path::PathBuf,
+    io::Write,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -57,6 +58,8 @@ pub struct Settings {
     pub replace_download_menu: bool,
     pub spotify_spoof: bool,
     pub last_notified_version: Option<String>,
+    // Unix milliseconds of the last successfully claimed update notice.
+    pub last_update_notice_at: Option<u64>,
     pub last_update_check: Option<u64>,
 }
 
@@ -110,6 +113,7 @@ impl Default for Settings {
             replace_download_menu: true,
             spotify_spoof: false,
             last_notified_version: None,
+            last_update_notice_at: None,
             last_update_check: None,
         }
     }
@@ -221,6 +225,31 @@ pub fn update_if(settings: &SharedSettings, change: impl FnOnce(&mut Settings) -
     true
 }
 
+// An optional notice must not be shown if its cooldown cannot be saved.
+// Hold the existing shared-settings lock; modify the live value only after the
+// complete replacement has been durably written. Ordinary setting behavior is
+// unchanged, and all paths retain the app's own preview/production identity.
+pub(crate) fn update_if_persisted(settings: &SharedSettings, change: impl FnOnce(&mut Settings) -> bool) -> bool {
+    let Some(path) = settings_path() else { return false; };
+    persisted_update_at(settings, &path, change)
+}
+
+fn persisted_update_at(settings: &SharedSettings, path: &Path, change: impl FnOnce(&mut Settings) -> bool) -> bool {
+    let Ok(mut current) = settings.lock() else { return false; };
+    let mut next = current.clone();
+    if !change(&mut next) { return false; }
+    next.normalize();
+    let Some(parent) = path.parent() else { return false; };
+    let Ok(json) = serde_json::to_vec_pretty(&next) else { return false; };
+    if fs::create_dir_all(parent).is_err() { return false; }
+    let Ok(mut file) = tempfile::NamedTempFile::new_in(parent) else { return false; };
+    if file.write_all(&json).is_err() || file.as_file().sync_all().is_err() || file.persist(path).is_err() {
+        return false;
+    }
+    *current = next;
+    true
+}
+
 fn settings_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -303,6 +332,35 @@ mod tests {
             settings.normalize();
             assert_eq!(settings.lyrics_line_effect, effect);
         }
+    }
+
+    #[test]
+    fn update_notice_claim_is_durable_or_not_consumed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let state = Arc::new(Mutex::new(Settings::default()));
+        assert!(persisted_update_at(&state, &path, |settings| {
+            settings.last_notified_version = Some("7.8.0".into());
+            settings.last_update_notice_at = Some(1234);
+            true
+        }));
+        let saved: Settings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.last_notified_version.as_deref(), Some("7.8.0"));
+        assert_eq!(saved.last_update_notice_at, Some(1234));
+        assert_eq!(snapshot(&state).last_update_notice_at, Some(1234));
+        // An unwriteable path does not consume the cooldown or change the
+        // in-memory state. In particular, never show an unrecorded notice.
+        let file_parent = directory.path().join("file-not-directory");
+        fs::write(&file_parent, "not a directory").unwrap();
+        assert!(!persisted_update_at(&state, &file_parent.join("settings.json"), |settings| {
+            settings.last_notified_version = Some("7.9.0".into());
+            settings.last_update_notice_at = Some(5678);
+            true
+        }));
+        assert_eq!(snapshot(&state).last_notified_version.as_deref(), Some("7.8.0"));
+        assert_eq!(snapshot(&state).last_update_notice_at, Some(1234));
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.last_update_notice_at, None);
     }
 
     #[test]

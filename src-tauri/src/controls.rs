@@ -1,7 +1,7 @@
 use crate::{
     adblock::{self, AdBlockController},
     platform,
-    presence::{PresenceController, TrackMetadata},
+    presence::{ClockUpdate, MediaClock, MediaClockState, PresenceController, TrackMetadata},
     settings::{self, SharedSettings},
 };
 use std::{
@@ -106,6 +106,7 @@ pub struct TrackThemePalette {
 struct TimedTrack {
     track: TrackMetadata,
     updated_at: std::time::Instant,
+    pending_seek: Option<(u64, std::time::Instant)>,
 }
 
 struct ShellUi {
@@ -1098,28 +1099,85 @@ pub fn sync_track_now(app: &AppHandle) {
     eval_main(app, "window.__ytmSyncTrackNow?.();");
 }
 
-#[cfg(windows)]
-pub fn seek_track(app: &AppHandle, target_seconds: u64) {
-    let clamped_seconds = app
-        .try_state::<ShellUi>()
-        .and_then(|shell| {
-            shell.last_track.lock().ok().and_then(|mut guard| {
-                let entry = guard.as_mut()?;
-                let max_secs = entry.track.duration_seconds.unwrap_or(target_seconds);
-                let clamped = target_seconds.min(max_secs);
-                entry.track.elapsed_seconds = Some(clamped);
-                entry.updated_at = std::time::Instant::now();
-                Some(clamped)
-            })
-        })
-        .unwrap_or(target_seconds);
 
-    let script = format!(
-        "(() => {{ const m = document.querySelector('video, audio'); if (m && Number.isFinite(m.duration)) {{ const t = Math.max(0, Math.min(m.duration, {clamped_seconds})); m.currentTime = t; m.dispatchEvent(new Event('seeked')); }} }})();"
-    );
+#[cfg(windows)]
+pub fn set_tray_clock_active(app: &AppHandle, active: bool) {
+    eval_main(app, if active { "window.__ytmTrayClockActive?.(true);" }
+        else { "window.__ytmTrayClockActive?.(false);" });
+}
+
+fn same_clock_track(track: &TrackMetadata, title: &str, artist: &Option<String>, url: &Option<String>) -> bool {
+    track.title == title && match (&track.url, url) {
+        (Some(a), Some(b)) => a == b,
+        _ => &track.artist == artist,
+    }
+}
+
+fn current_pending(entry: &TimedTrack, now: std::time::Instant) -> Option<(u64, std::time::Instant)> {
+    entry.pending_seek.filter(|(_, started)| now.saturating_duration_since(*started).as_secs() < 27)
+}
+
+fn apply_clock_to_track(entry: &mut TimedTrack, clock: MediaClock, playing: bool, now: std::time::Instant) -> bool {
+    // Reject old metadata/clock replies until the most recent requested seek is acknowledged.
+    let pending = current_pending(entry, now);
+    if entry.track.clock.is_some_and(|old| clock.seek_epoch < old.seek_epoch)
+        || pending.is_some_and(|(epoch, _)| clock.seek_epoch < epoch) {
+        return false;
+    }
+    entry.pending_seek = if clock.pending_seek {
+        pending.filter(|(epoch, _)| *epoch == clock.seek_epoch)
+    } else { None };
+    entry.track.clock = Some(clock);
+    entry.track.playing = playing;
+    if let Some(ms) = clock.position_ms { entry.track.elapsed_seconds = Some(ms / 1000); }
+    if let Some(ms) = clock.duration_ms.filter(|d| *d > 0) {
+        entry.track.duration_seconds = Some(ms.saturating_add(999) / 1000);
+    }
+    entry.updated_at = now;
+    true
+}
+
+pub fn update_media_clock(app: &AppHandle, update: ClockUpdate) {
+    let Some(shell) = app.try_state::<ShellUi>() else { return; };
+    let changed = shell.last_track.lock().ok().and_then(|mut guard| {
+        let entry = guard.as_mut()?;
+        if !same_clock_track(&entry.track, &update.title, &update.artist, &update.url) { return None; }
+        Some(apply_clock_to_track(entry, update.clock, update.playing, std::time::Instant::now()))
+    }).unwrap_or(false);
+    if changed {
+        #[cfg(windows)]
+        crate::tray_popup::refresh(app);
+    }
+}
+
+#[cfg(windows)]
+pub fn seek_track(app: &AppHandle, target_ms: u64) {
+    let wall_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|t| t.as_millis() as u64).unwrap_or(1);
+    let (clamped_ms, epoch) = app.try_state::<ShellUi>().and_then(|shell| {
+        shell.last_track.lock().ok().and_then(|mut guard| {
+            let entry = guard.as_mut()?;
+            let duration = entry.track.duration_ms();
+            let clamped = target_ms.min(duration.unwrap_or(target_ms));
+            let now = std::time::Instant::now();
+            let epoch = entry.track.clock.map_or(wall_epoch, |clock| wall_epoch.max(clock.seek_epoch.saturating_add(1)));
+            entry.pending_seek = Some((epoch, now));
+            entry.track.elapsed_seconds = Some(clamped / 1000);
+            entry.track.clock = Some(MediaClock {
+                position_ms: Some(clamped), duration_ms: duration,
+                state: MediaClockState::Seeking, seek_epoch: epoch, pending_seek: true,
+            });
+            entry.updated_at = now;
+            Some((clamped, epoch))
+        })
+    }).unwrap_or((target_ms, wall_epoch));
+    // The web helper publishes the requested clock immediately, then confirms
+    // from actual media events. No fabricated seeked event.
+    let script = format!("window.__ytmRequestSeek?.({clamped_ms}, {epoch});");
     eval_main(app, &script);
     crate::tray_popup::refresh(app);
 }
+
 
 pub fn current_theme_palette(app: &AppHandle) -> Option<TrackThemePalette> {
     app.try_state::<ShellUi>()
@@ -1165,9 +1223,30 @@ pub fn update_now_playing(app: &AppHandle, track: Option<&TrackMetadata>) {
     };
 
     if let Ok(mut guard) = shell.last_track.lock() {
-        *guard = track.map(|value| TimedTrack {
-            track: value.clone(),
-            updated_at: std::time::Instant::now(),
+        let now = std::time::Instant::now();
+        let previous = guard.take();
+        *guard = track.map(|value| {
+            let mut entry = TimedTrack { track: value.clone(), updated_at: now, pending_seek: None };
+            if let Some(prev) = previous.as_ref().filter(|p|
+                same_clock_track(&p.track, &entry.track.title, &entry.track.artist, &entry.track.url)) {
+                let pending = current_pending(prev, now);
+                let stale = match (entry.track.clock, prev.track.clock) {
+                    (Some(new), Some(old)) => new.seek_epoch < old.seek_epoch,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if stale || pending.is_some_and(|(epoch, _)| entry.track.clock.map_or(true, |c| c.seek_epoch < epoch)) {
+                    entry.pending_seek = pending;
+                    entry.track.clock = prev.track.clock;
+                    entry.track.elapsed_seconds = prev.track.elapsed_seconds;
+                    entry.updated_at = prev.updated_at;
+                } else if let Some(pending) = pending {
+                    if entry.track.clock.is_some_and(|c| c.seek_epoch == pending.0 && c.pending_seek) {
+                        entry.pending_seek = Some(pending);
+                    }
+                }
+            }
+            entry
         });
     }
 
@@ -1273,6 +1352,28 @@ pub fn toggle_main_window(app: &AppHandle) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn media_clock_rejects_old_seek_reply_after_new_generation() {
+        let now = std::time::Instant::now();
+        let mut entry = TimedTrack { track: track("Test", Some("Artist"), true), updated_at: now, pending_seek: Some((5, now)) };
+        entry.track.clock = Some(MediaClock { position_ms: Some(7_000), duration_ms: Some(93_600),
+            state: MediaClockState::Seeking, seek_epoch: 5, pending_seek: true });
+        let old = MediaClock { position_ms: Some(91_000), duration_ms: Some(93_600),
+            state: MediaClockState::Playing, seek_epoch: 4, pending_seek: false };
+        assert!(!apply_clock_to_track(&mut entry, old, true, now));
+        assert_eq!(entry.track.position_ms(), Some(7_000));
+        let newer = MediaClock { position_ms: Some(28_123), duration_ms: Some(93_600),
+            state: MediaClockState::Buffering, seek_epoch: 6, pending_seek: false };
+        assert!(apply_clock_to_track(&mut entry, newer, true, now));
+        assert!(entry.pending_seek.is_none());
+        assert_eq!(entry.track.position_ms(), Some(28_123));
+        assert!(!entry.track.clock_advancing());
+        assert!(!apply_clock_to_track(&mut entry, old, true, now));
+        assert_eq!(entry.track.position_ms(), Some(28_123));
+        assert_eq!(entry.track.duration_seconds, Some(94));
+        assert!(!same_clock_track(&entry.track, "Other", &None, &None));
+    }
+
     fn track(title: &str, artist: Option<&str>, playing: bool) -> TrackMetadata {
         TrackMetadata {
             title: title.to_string(),
@@ -1282,6 +1383,7 @@ mod tests {
             url: None,
             cover_url: None,
             elapsed_seconds: None,
+            clock: None,
             duration_seconds: None,
         }
     }

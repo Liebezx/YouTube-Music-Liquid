@@ -2,6 +2,34 @@ use crate::{lyrics, presence::TrackMetadata};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub const INSTRUMENTAL_MARKER: &str = "♪ Instrumental ♪";
+
+pub fn instrumental_text(text: &str) -> bool {
+    matches!(text.trim(), "" | "♪" | "..." | "•••" | INSTRUMENTAL_MARKER)
+}
+
+// Match the web renderer's insertInstrumentalBreaks exactly: retain provider
+// markers and blank timed entries, create explicit intro/gap rows.
+fn timed_timeline(mut raw: Vec<lyrics::LyricLine>) -> Vec<(i64, String)> {
+    raw.sort_by_key(|line| line.time_in_ms);
+    let mut result = Vec::with_capacity(raw.len() + 8);
+    if raw.first().is_some_and(|line| line.time_in_ms > 7500) {
+        result.push((0, INSTRUMENTAL_MARKER.to_owned()));
+    }
+    for (i, line) in raw.iter().enumerate() {
+        let text = if instrumental_text(&line.text) { INSTRUMENTAL_MARKER.to_owned() } else { line.text.clone() };
+        result.push((line.time_in_ms, text));
+        if let Some(next) = raw.get(i + 1) {
+            let duration = if line.duration < 60_000 { line.duration.max(0) } else { 3_000 };
+            let start = line.time_in_ms.saturating_add(duration);
+            if next.time_in_ms.saturating_sub(start) > 9500 {
+                result.push((start, INSTRUMENTAL_MARKER.to_owned()));
+            }
+        }
+    }
+    result
+}
+
 #[derive(Default, Clone)]
 pub struct Sheet {
     pub lines: Vec<(i64, String)>,
@@ -43,10 +71,11 @@ pub fn snapshot(
     let t = track.filter(|t| !t.title.is_empty())?;
     let artist = t.artist.clone().unwrap_or_default();
     let key = format!(
-        "{}\0{}\0{}",
+        "{}\0{}\0{}\0{}",
         artist,
         t.title,
-        t.duration_seconds.unwrap_or_default()
+        t.duration_seconds.unwrap_or_default(),
+        t.url.as_deref().unwrap_or_default()
     );
     let mut c = cache().lock().ok()?;
     if c.key != key || c.retry.is_some_and(|time| Instant::now() >= time) {
@@ -73,15 +102,14 @@ pub fn snapshot(
             }
             let mut sheet = Sheet::default();
             if let Ok(Some(result)) = lyrics::lookup(&q) {
-                sheet.lines = result
-                    .lines
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|l| !l.text.trim().is_empty())
-                    .map(|l| (l.time_in_ms, l.text))
-                    .collect();
-                sheet.lines.sort_by_key(|l| l.0);
-                sheet.timed = sheet.lines.iter().any(|l| l.0 > 0);
+                let raw = result.lines.unwrap_or_default();
+                sheet.timed = raw.iter().any(|line| line.time_in_ms > 0);
+                sheet.lines = if sheet.timed {
+                    timed_timeline(raw)
+                } else {
+                    raw.into_iter().filter(|l| !l.text.trim().is_empty())
+                        .map(|l| (l.time_in_ms, l.text)).collect()
+                };
                 if sheet.lines.is_empty() {
                     sheet.lines = result
                         .lyrics
@@ -121,7 +149,7 @@ pub fn snapshot(
                 }
                 let req = lyrics::TranslateRequest {
                     target: "ru".into(),
-                    lines: chunk.iter().map(|l| l.1.clone()).collect(),
+                    lines: chunk.iter().map(|l| if instrumental_text(&l.1) { String::new() } else { l.1.clone() }).collect(),
                 };
                 translated.extend(lyrics::translate_lines(&req).translations);
             }
@@ -141,6 +169,23 @@ pub fn snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timeline_matches_web_instrumental_intro_gaps_and_provider_markers() {
+        let line = |time_in_ms, duration, text: &str| lyrics::LyricLine {
+            time: String::new(), time_in_ms, duration, text: text.into(), words: Vec::new(),
+        };
+        let timeline = timed_timeline(vec![line(9000, 2000, "A"), line(23000, 3000, "B"), line(26000, 5000, "")]);
+        assert_eq!(timeline, vec![(0, INSTRUMENTAL_MARKER.to_owned()), (9000, "A".into()),
+            (11000, INSTRUMENTAL_MARKER.to_owned()), (23000, "B".into()), (26000, INSTRUMENTAL_MARKER.to_owned())]);
+        let sheet = Sheet { lines: timeline, timed: true, ..Default::default() };
+        assert_eq!(sheet.current(11000, 0.), Some(2));
+        assert_eq!(sheet.current(22999, 0.), Some(2));
+        assert_eq!(sheet.current(23000, 0.), Some(3));
+        assert!(instrumental_text("♪"));
+        assert!(instrumental_text("•••"));
+        assert!(!instrumental_text("A"));
+    }
+
     #[test]
     fn seek_pause_intro_and_plain_text() {
         let mut s = Sheet {

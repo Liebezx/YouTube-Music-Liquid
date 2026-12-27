@@ -52,6 +52,49 @@ pub fn handle_title(window: &WebviewWindow, title: &str, state: &AppState) {
     };
 
     match request.kind.as_str() {
+        "stall_diagnostic" => {
+            if window.app_handle().config().identifier != "app.ytmusic.liquid.preview772" {
+                send_response(window, request.id, &FeatureResponse {
+                    ok: false, status: Some(400), body: None, headers: HashMap::new(),
+                    settings: None, error: Some("Preview diagnostic disabled.".to_string()),
+                });
+                return;
+            }
+            let record = request.value.as_ref().and_then(crate::stall_diagnostic::parse);
+            let directory = (window.app_handle().config().identifier == "app.ytmusic.liquid.preview772")
+                .then(|| window.app_handle().path().app_local_data_dir().ok()).flatten();
+            if directory.is_some() && record.is_some() && !crate::stall_diagnostic::permit() {
+                // A repeated title/too-fast send is harmless; do not spawn a worker.
+                send_response(window, request.id, &FeatureResponse {
+                    ok: true, status: Some(200), body: None, headers: HashMap::new(),
+                    settings: None, error: None,
+                });
+                return;
+            }
+            send_ack(window, request.id);
+            let window = window.clone();
+            thread::spawn(move || {
+                let ok = directory.as_deref().zip(record.as_ref()).is_some_and(|(dir, data)| {
+                    crate::stall_diagnostic::append(dir, data).is_ok()
+                });
+                let response = FeatureResponse {
+                    ok, status: Some(if ok { 200 } else { 400 }), body: None,
+                    headers: HashMap::new(), settings: None,
+                    error: (!ok).then(|| "preview stall diagnostic unavailable".to_string()),
+                };
+                send_response(&window, request.id, &response);
+            });
+        }
+        "claim_update_notice" => {
+            let claim = request.value
+                .and_then(|value| serde_json::from_value::<crate::liquid_update::NoticeRequest>(value).ok())
+                .map(|value| crate::liquid_update::claim_notice(window, &state.settings, &value))
+                .unwrap_or(crate::liquid_update::NoticeClaim::NotDue);
+            send_response(window, request.id, &FeatureResponse {
+                ok: true, status: Some(200), body: serde_json::to_string(&claim).ok(),
+                headers: HashMap::new(), settings: None, error: None,
+            });
+        }
         "get_app_status" => {
             let status = serde_json::json!({
                 "discord": state.presence.status(),
@@ -265,7 +308,10 @@ fn handle_action(window: &WebviewWindow, action: &str, state: &AppState) -> Resu
             if !crate::liquid_update::status().ready {return Err("Обновление ещё не готово".into());}
             app.request_restart();
         }
-        "refresh_release" => crate::liquid_update::request(app),
+        "refresh_release" => crate::liquid_update::request_manual(app),
+        other if other.starts_with("download_release:") => {
+            crate::liquid_update::download(app, &other["download_release:".len()..])?;
+        }
         "clear_cache" => {
             controls::clear_cache(app);
         }
@@ -593,6 +639,16 @@ fn parse_request(title: &str) -> Option<FeatureRequest> {
 
     match request.kind.as_str() {
         "get_settings" | "get_app_status" => Some(request),
+        "claim_update_notice" => {
+            let valid = raw.len() <= 512 && request.value.as_ref().and_then(|value| {
+                serde_json::from_value::<crate::liquid_update::NoticeRequest>(value.clone()).ok()
+            }).is_some_and(|value| value.version.len() <= 40 && value.checked_at > 0);
+            valid.then_some(request)
+        }
+        "stall_diagnostic" => {
+            (raw.len() <= 2048 && request.value.as_ref().and_then(crate::stall_diagnostic::parse).is_some())
+                .then_some(request)
+        }
         "set_setting" => {
             if request.key.is_some() && request.value.is_some() {
                 Some(request)
@@ -844,6 +900,19 @@ mod tests {
         let parsed = parse_request(set).expect("set setting");
         assert_eq!(parsed.kind, "set_setting");
         assert_eq!(parsed.key.as_deref(), Some("synced_lyrics"));
+    }
+
+    #[test]
+    fn update_notice_claim_needs_a_bounded_checked_version() {
+        assert!(parse_request(r#"YTMFEATURE:{"id":1,"kind":"claim_update_notice","value":{"version":"7.8.0","checked_at":1234}}"#).is_some());
+        for invalid in [
+            r#"YTMFEATURE:{"id":1,"kind":"claim_update_notice"}"#,
+            r#"YTMFEATURE:{"id":1,"kind":"claim_update_notice","value":{"version":"7.8.0","checked_at":0}}"#,
+            r#"YTMFEATURE:{"id":1,"kind":"claim_update_notice","value":{"version":"7.8.0","checked_at":1234,"extra":true}}"#,
+            r#"YTMFEATURE:{"id":1,"kind":"claim_update_notice","value":{"version":"7.8.0","checked_at":-1}}"#,
+        ] {
+            assert!(parse_request(invalid).is_none());
+        }
     }
 
     #[test]

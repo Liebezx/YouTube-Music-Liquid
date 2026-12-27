@@ -372,6 +372,7 @@ mod tests {
             url: None,
             cover_url: None,
             elapsed_seconds: Some(0),
+            clock: None,
             duration_seconds: Some(duration),
         }
     }

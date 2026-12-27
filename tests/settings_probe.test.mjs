@@ -296,12 +296,13 @@ test("header actions default off, persist independently and stay local", () => {
   second.set("header_cast",false);
   assert.equal(second.root.attributes.has("data-ytm-cast"),false);
 });
-test("Liquid compares installed and GitHub versions and ignores delayed replies", async () => {
-  const controls = new Map();
+test("Liquid update settles quickly without a false checking flash and keeps one action in flight", async () => {
+  let controls = new Map();
+  const calls = [];
+  let completeAction = null;
+  let authoritative = {revision:2,latest:"7.6.2",message:"Локальная версия новее",checked_at:1766850000000};
   const ctx = {
-    APP_VERSION: "7.6.4",
-    setTimeout: fn => fn(),
-    setHTML() {},
+    APP_VERSION: "7.6.4", setTimeout, clearTimeout, setHTML() {},
     document: { createElement() {
       const element = createMockElement("div");
       element.querySelector = selector => {
@@ -310,32 +311,120 @@ test("Liquid compares installed and GitHub versions and ignores delayed replies"
       };
       return element;
     }},
-    calls: [],
   };
   ctx.window = ctx;
   ctx.__ytmFeatures = {
-    getAppStatus: async () => ({body: JSON.stringify({liquid:{revision: 2,latest:"7.6.2",message:"Локальная версия новее"}})}),
-    triggerAction: async action => ctx.calls.push(action),
+    getAppStatus: async () => ({body: JSON.stringify({liquid:authoritative})}),
+    triggerAction: action => { calls.push(action); return new Promise(resolve=>{completeAction=resolve;}); },
   };
   const start = source.indexOf("  function renderSystem(");
   const end = source.indexOf("  function renderModal(", start);
-  vm.runInNewContext(source.slice(start,end) + "\nrenderSystem(document.createElement('section'));", ctx);
-  await new Promise(resolve => setImmediate(resolve));
-  const labels = controls.get("[data-liquid-versions]");
-  const button = controls.get("[data-liquid-refresh]");
-  assert.equal(labels.textContent, "Установлена v7.6.4 · GitHub v7.6.2");
+  vm.runInNewContext(source.slice(start,end) + "\nwindow.renderAgain = () => renderSystem(document.createElement('section')); renderAgain();", ctx);
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const push = info => { authoritative = info; ctx.__liquidVersion(info); };
+  const done = async () => { completeAction?.(); completeAction=null; await flush(); };
+  await flush();
+  let labels = controls.get("[data-liquid-versions]");
+  let button = controls.get("[data-liquid-refresh]");
+  let status = controls.get("[data-liquid-state]");
+  let progress = controls.get("[data-liquid-progress]");
+  const oldLabel = labels.textContent, oldStatus = status.textContent;
+  assert.equal(oldLabel,"Установлена v7.6.4 · GitHub v7.6.2");
+  button.click();button.click();
+  assert.deepEqual(calls,["refresh_release"]);
+  assert.equal(button.getAttribute("aria-disabled"),"true");
+  assert.equal(button.textContent,"Проверить");
+  assert.equal(status.textContent,oldStatus);
+  assert.equal(progress.hidden,true);
+  push({revision:3,latest:"7.6.2",busy:true,checking:true,message:"Проверка GitHub…"});
+  assert.equal(button.textContent,"Проверить");
+  assert.equal(labels.textContent,oldLabel);
+  assert.equal(status.textContent,oldStatus);
+  push({revision:4,latest:"7.6.2",message:"Локальная версия новее",checked_at:1766850001000});
+  assert.equal(button.textContent,"Проверить");
+  assert.notEqual(status.textContent,oldStatus);
+  assert.equal(labels.textContent,oldLabel);
+  await done();
+  assert.equal(button.getAttribute("aria-disabled"),"false");
+  const checkedResult = status.textContent;
+  const checkedTitle = status.title;
   button.click();
-  ctx.__liquidVersion({revision:3, latest:"7.6.5",busy:true,progress:52,message:"Загрузка"});
-  assert.equal(button.disabled,true);
-  assert.equal(controls.get("[data-liquid-progress]").value,52);
-  ctx.__liquidVersion({revision:4, latest:"7.6.5",ready:true,message:"Готово"});
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(ctx.calls,["refresh_release"]);
-  assert.equal(button.textContent,"Перезапустить");
-  assert.equal(button.disabled,false);
+  // A delayed local bridge response is not proof a network check is running.
+  await new Promise(resolve => setTimeout(resolve,220));
+  assert.equal(button.textContent,"Проверить");
+  assert.equal(button.getAttribute("data-liquid-working"),null);
+  assert.equal(status.textContent,checkedResult);
+  assert.equal(progress.hidden,true);
+  push({revision:5,latest:"7.6.2",message:"Локальная версия новее",checked_at:1766850001000,recent:true});
+  await done();
+  assert.equal(status.textContent,checkedResult);
+  assert.equal(status.title,checkedTitle);
+  assert.doesNotMatch(status.textContent,/недавно|повторите|ожидайте/i);
+  assert.match(status.textContent,/\d{2}:\d{2}:\d{2}$/);
+  assert.equal(button.getAttribute("aria-disabled"),"false");
+
+  button.click();
+  push({revision:6,latest:"7.6.2",busy:true,checking:true,message:"Проверка GitHub…"});
+  controls = new Map();
+  ctx.renderAgain();
+  labels=controls.get("[data-liquid-versions]");
+  button=controls.get("[data-liquid-refresh]");
+  status=controls.get("[data-liquid-state]");
+  progress=controls.get("[data-liquid-progress]");
+  button.click();
+  assert.equal(calls.length,3);
+  await new Promise(resolve => setTimeout(resolve,220));
+  assert.equal(button.textContent,"Проверка…");
+  assert.equal(labels.textContent,oldLabel);
+  assert.equal(progress.hidden,true);
+  push({revision:7,latest:"7.6.5",available:true,message:"Доступна новая версия.",checked_at:1766850017000});
+  ctx.__liquidVersion({revision:6,busy:true,checking:true,message:"Устаревший ответ"});
+  await done();
+  assert.equal(button.textContent,"Скачать");
   assert.equal(labels.textContent,"Установлена v7.6.4 · GitHub v7.6.5");
+  button.click();button.click();
+  assert.deepEqual(calls,["refresh_release","refresh_release","refresh_release","download_release:7.6.5"]);
+  push({revision:8,latest:"7.6.5",busy:true,progress:52,message:"Загрузка"});
+  assert.equal(progress.hidden,false);
+  assert.equal(progress.value,52);
+  assert.match(status.textContent,/52%/);
+  push({revision:9,latest:"7.6.5",busy:true,progress:null,message:"Проверка подписи…"});
+  assert.equal(progress.hidden,true);
+  push({revision:10,latest:"7.6.5",ready:false,available:false,message:"ZIP сохранён"});
+  await done();
+  assert.equal(button.textContent,"Проверить"); // preview never offers installation
+  assert.equal(progress.hidden,true);
   button.click();
-  await new Promise(resolve=>setImmediate(resolve));
-  assert.deepEqual(ctx.calls,["refresh_release","restart_release"]);
+  push({revision:11,latest:"7.6.5",busy:true,checking:true,message:"Проверка GitHub…"});
+  push({revision:12,latest:"7.6.5",message:"GitHub недоступен.",checked_at:1766850017000});
+  await done();
+  const failedResult=status.textContent;
+  assert.match(failedResult,/^GitHub недоступен\./);
+  assert.match(status.title,/Последняя успешная проверка/);
+  assert.equal(button.textContent,"Проверить");
+  button.click();
+  push({revision:13,latest:"7.6.5",message:"GitHub недоступен.",checked_at:1766850017000,recent:true});
+  await done();
+  assert.equal(status.textContent,failedResult); // a cached failure stays a failure
+  assert.equal(button.textContent,"Проверить");
+  push({revision:14,latest:"7.6.5",ready:true,message:"Готово"});
+  button.click();
   assert.equal(button.textContent,"Установка…");
+  assert.equal(progress.hidden,true);
+  assert.equal(calls.at(-1),"restart_release");
+  await done();
+});
+
+test("Liquid update controls reserve stable geometry in every state", () => {
+  const rule = selector => {
+    const start = source.indexOf(selector);
+    assert.ok(start >= 0, "missing style for " + selector);
+    return source.slice(start, source.indexOf("}", start));
+  };
+  assert.match(rule(".ytm-liquid-update-card [data-liquid-refresh] {"), /flex:\s*0 0 124px;[\s\S]*width:\s*124px;[\s\S]*height:\s*28px;/);
+  assert.match(rule(".ytm-liquid-update-card [data-liquid-state] {"), /height:\s*2.8em;/);
+  assert.match(rule(".ytm-liquid-update-card [data-liquid-state] {"), /-webkit-line-clamp:\s*2;/);
+  assert.match(rule(".ytm-liquid-update-card [data-liquid-state] {"), /overflow:\s*hidden;/);
+  assert.match(rule(".ytm-liquid-update-card [data-liquid-progress] {"), /position:\s*absolute;/);
+  assert.match(rule(".ytm-liquid-update-card [data-liquid-progress][hidden] {"), /display:\s*none\s*!important;/);
 });

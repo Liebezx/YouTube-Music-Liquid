@@ -503,6 +503,7 @@ mod tests {
             url: None,
             cover_url: Some("https://example.com/untrusted.jpg".to_string()),
             elapsed_seconds: Some(15),
+            clock: None,
             duration_seconds: Some(180),
         };
 

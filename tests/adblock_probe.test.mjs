@@ -8,7 +8,7 @@ const probeScript = readFileSync(
   "utf8",
 );
 
-function createHarness({ fetch, adShowing = false, enabled = true, hostname = "music.youtube.com" } = {}) {
+function createHarness({ fetch, adShowing = false, enabled = true, hostname = "music.youtube.com", audioEngine = null, realAudioEngine = false } = {}) {
   const intervals = [];
   const styles = [];
   const playerClasses = new Set(adShowing ? ["ad-showing"] : []);
@@ -19,7 +19,10 @@ function createHarness({ fetch, adShowing = false, enabled = true, hostname = "m
     duration: 30,
     muted: false,
     playbackRate: 1,
+    volume: 1,
   };
+  let mediaList = [media];
+  let audioContexts = 0;
   const player = {
     classList: {
       contains: (name) => playerClasses.has(name),
@@ -55,7 +58,7 @@ function createHarness({ fetch, adShowing = false, enabled = true, hostname = "m
       return null;
     },
     querySelectorAll(selector) {
-      return selector === "video, audio" ? [media] : [];
+      return selector === "video, audio" ? mediaList : [];
     },
   };
   class MutationObserver {
@@ -81,17 +84,27 @@ function createHarness({ fetch, adShowing = false, enabled = true, hostname = "m
   if (fetch) window.fetch = fetch;
   window.window = window;
 
-  vm.runInNewContext(probeScript, {
-    Response, document,
-    location,
-    MutationObserver,
-    window,
-  });
+  const vmContext = {
+    Response, document, location, MutationObserver, window,
+    AudioContext: class {
+      constructor() { audioContexts++; throw new Error("Unexpected AudioContext during ad guard"); }
+    },
+  };
+  if (realAudioEngine || audioEngine) {
+    window.__ytmFeatures = {media:()=>mediaList[0], config:{equalizer:false,crossfade:false}, audioEngine:audioEngine || undefined};
+    if (realAudioEngine) {
+      const engineSource = readFileSync(new URL("../src-tauri/src/audio_engine_probe.js",import.meta.url),"utf8");
+      vm.runInNewContext(engineSource,vmContext);
+    }
+  }
+  vm.runInNewContext(probeScript,vmContext);
 
   return {
     window, location,
     media,
     playerClasses,
+    setMediaList(next) {mediaList=next;},
+    audioContexts:()=>audioContexts,
     run() {
       for (const callback of intervals) {
         callback();
@@ -262,4 +275,51 @@ test("disabled, unrelated and non-JSON responses retain their original readers",
     assert.equal(result.json, Response.prototype.json);
     assert.equal(result.text, Response.prototype.text);
   }
+});
+
+
+test("ad guard uses the real existing-node-only mute API when DSP is disabled", () => {
+  const harness=createHarness({realAudioEngine:true,adShowing:true});
+  harness.run();
+  assert.equal(harness.media.muted,true);
+  assert.equal(harness.audioContexts(),0);
+  assert.equal(harness.window.__ytmFeatures.audioEngine.diagnosticState().graph,false);
+  harness.playerClasses.delete("ad-showing");
+  harness.run();
+  assert.equal(harness.media.muted,false);
+  assert.equal(harness.media.playbackRate,1);
+  assert.equal(harness.audioContexts(),0);
+  assert.equal(harness.window.__ytmFeatures.audioEngine.diagnosticState().context,"none");
+});
+
+test("ad restore includes detached/reused media and never resets the fader", () => {
+  const flags=[];
+  let legacyFaderCalls=0;
+  const harness=createHarness({adShowing:false,audioEngine:{
+    setAdMuted(value){flags.push(value);},
+    setFaderGain(){legacyFaderCalls++;},
+  }});
+  harness.media.volume=0.8;
+  harness.media.playbackRate=1.2;
+  harness.playerClasses.add("ad-showing");
+  harness.run();
+  assert.equal(harness.media.muted,true);
+  assert.equal(harness.media.playbackRate,16);
+  const replacement={currentTime:2,duration:30,muted:true,volume:0.35,playbackRate:0.9};
+  harness.setMediaList([replacement]);
+  harness.run();
+  assert.equal(replacement.volume,0);
+  harness.playerClasses.delete("ad-showing");
+  harness.run();
+  assert.equal(harness.media.muted,false);
+  assert.equal(harness.media.volume,0.8);
+  assert.equal(harness.media.playbackRate,1.2);
+  assert.equal(replacement.muted,true); // preserve user's original mute
+  assert.equal(replacement.volume,0.35);
+  assert.equal(replacement.playbackRate,0.9);
+  assert.equal(flags.at(-1),false);
+  assert.equal(legacyFaderCalls,0);
+  harness.setMediaList([harness.media]);
+  harness.run();
+  assert.equal(harness.media.playbackRate,1.2);
 });

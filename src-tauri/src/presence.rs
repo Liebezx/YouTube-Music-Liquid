@@ -202,6 +202,7 @@ fn update_presence_state(state: &mut PresenceState, command: PresenceCommand) {
                 update_track_presence_state(state, track);
             }
         }
+        PresenceCommand::Message(PresenceMessage::Clock(_)) => {}
         PresenceCommand::Message(PresenceMessage::Clear) => {
             state.current_track = None;
             clear_presence_state(state);
@@ -330,6 +331,7 @@ fn clear_presence_state(state: &mut PresenceState) {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PresenceMessage {
     Track(TrackMetadata),
+    Clock(ClockUpdate),
     Clear,
 }
 
@@ -337,6 +339,7 @@ pub enum PresenceMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum TypedPresenceMessage {
     Track { track: TrackMetadata },
+    Clock { update: ClockUpdate },
     Clear,
 }
 
@@ -344,9 +347,40 @@ impl From<TypedPresenceMessage> for PresenceMessage {
     fn from(message: TypedPresenceMessage) -> Self {
         match message {
             TypedPresenceMessage::Track { track } => PresenceMessage::Track(track),
+            TypedPresenceMessage::Clock { update } => PresenceMessage::Clock(update),
             TypedPresenceMessage::Clear => PresenceMessage::Clear,
         }
     }
+}
+
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaClockState {
+    Playing, Paused, Buffering, Seeking, Ended,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+pub struct MediaClock {
+    pub position_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub state: MediaClockState,
+    #[serde(default)]
+    pub seek_epoch: u64,
+    #[serde(default)]
+    pub pending_seek: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct ClockUpdate {
+    pub title: String,
+    pub artist: Option<String>,
+    pub url: Option<String>,
+    pub playing: bool,
+    pub clock: MediaClock,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -359,9 +393,23 @@ pub struct TrackMetadata {
     pub cover_url: Option<String>,
     pub elapsed_seconds: Option<u64>,
     pub duration_seconds: Option<u64>,
+    #[serde(default)]
+    pub clock: Option<MediaClock>,
 }
 
 impl TrackMetadata {
+    pub fn duration_ms(&self) -> Option<u64> {
+        self.clock.and_then(|c| c.duration_ms).filter(|d| *d > 0)
+            .or_else(|| self.duration_seconds.filter(|d| *d > 0).map(|d| d.saturating_mul(1000)))
+    }
+    pub fn position_ms(&self) -> Option<u64> {
+        self.clock.and_then(|c| c.position_ms)
+            .or_else(|| self.elapsed_seconds.map(|s| s.saturating_mul(1000)))
+    }
+    pub fn clock_advancing(&self) -> bool {
+        self.playing && self.clock.is_some_and(|c|
+            c.position_ms.is_some() && c.state == MediaClockState::Playing && !c.pending_seek)
+    }
     pub fn window_title(&self) -> String {
         match self.artist.as_deref().filter(|artist| !artist.is_empty()) {
             Some(artist) => format!("{} - {} - YouTube Music", self.title, artist),
@@ -607,7 +655,22 @@ mod tests {
                 assert_eq!(track.artist.as_deref(), Some("Artist"));
                 assert!(track.playing);
             }
-            PresenceMessage::Clear => panic!("expected track message"),
+            PresenceMessage::Clear | PresenceMessage::Clock(_) => panic!("expected track message"),
+        }
+    }
+
+    #[test]
+    fn parses_clock_probe_title() {
+        let title = r#"YTMRPC:{"type":"clock","update":{"title":"Song","artist":"Artist","url":"https://music.youtube.com/watch?v=x","playing":true,"clock":{"position_ms":28123,"duration_ms":93600,"state":"buffering","seek_epoch":123,"pending_seek":false}}}"#;
+        let parsed = parse_presence_title(title).expect("clock message");
+        match parsed {
+            PresenceMessage::Clock(update) => {
+                assert_eq!(update.clock.position_ms, Some(28123));
+                assert_eq!(update.clock.duration_ms, Some(93600));
+                assert_eq!(update.clock.state, MediaClockState::Buffering);
+                assert_eq!(update.clock.seek_epoch, 123);
+            }
+            _ => panic!("expected clock message"),
         }
     }
 
@@ -633,6 +696,7 @@ mod tests {
             url: None,
             cover_url: None,
             elapsed_seconds: None,
+            clock: None,
             duration_seconds: None,
         };
 
@@ -650,6 +714,7 @@ mod tests {
             url: None,
             cover_url: None,
             elapsed_seconds: None,
+            clock: None,
             duration_seconds: None,
         };
 
@@ -666,6 +731,7 @@ mod tests {
             url: None,
             cover_url: None,
             elapsed_seconds: None,
+            clock: None,
             duration_seconds: None,
         };
 
@@ -690,6 +756,7 @@ mod tests {
             url: None,
             cover_url: None,
             elapsed_seconds: None,
+            clock: None,
             duration_seconds: None,
         };
 
@@ -717,6 +784,7 @@ mod tests {
             url: None,
             cover_url: None,
             elapsed_seconds: None,
+            clock: None,
             duration_seconds: None,
         };
         let commands = coalesce_commands(vec![

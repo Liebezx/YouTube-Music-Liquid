@@ -392,6 +392,55 @@
       margin: 0;
     }
 
+    /* Keep the update action, status and download meter from reflowing the system list. */
+    .ytm-liquid-update-card {
+      position: relative;
+    }
+    .ytm-liquid-update-card .ytm-card-details {
+      min-width: 0;
+    }
+    .ytm-liquid-update-card [data-liquid-versions] {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .ytm-liquid-update-card [data-liquid-state] {
+      line-height: 1.4;
+      height: 2.8em;
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      overflow: hidden;
+      overflow-wrap: anywhere;
+    }
+    .ytm-liquid-update-card [data-liquid-refresh] {
+      box-sizing: border-box;
+      flex: 0 0 124px;
+      width: 124px;
+      height: 28px;
+      padding: 0 12px;
+      white-space: nowrap;
+      scale: none;
+    }
+    .ytm-liquid-update-card [data-liquid-refresh][aria-disabled="true"] {
+      cursor: default;
+    }
+    .ytm-liquid-update-card [data-liquid-refresh][data-liquid-working] {
+      opacity: .75;
+    }
+    .ytm-liquid-update-card [data-liquid-progress] {
+      position: absolute;
+      inset-inline-start: 18px;
+      bottom: 5px;
+      width: min(calc(100% - 36px), 360px);
+      height: 4px;
+      margin: 0;
+      pointer-events: none;
+    }
+    .ytm-liquid-update-card [data-liquid-progress][hidden] {
+      display: none !important;
+    }
+
     /* switch */
     .ytm-toggle {
       position: relative;
@@ -1090,7 +1139,7 @@
     group.className = "ytm-card-group";
 
     const release = document.createElement("div");
-    release.className = "ytm-settings-card";
+    release.className = "ytm-settings-card ytm-liquid-update-card";
     setHTML(release, `
       <div class="ytm-card-details">
         <div class="ytm-card-name">Автообновление Liquid</div>
@@ -1098,65 +1147,144 @@
         <div class="ytm-card-summary" data-liquid-state role="status"></div>
         <progress hidden data-liquid-progress max="100" aria-label="Обновление Liquid"></progress>
       </div>
-      <button class="ytm-action-btn" type="button" data-liquid-refresh>Проверить</button>
+      <button class="ytm-action-btn" type="button" data-liquid-refresh aria-disabled="false">Проверить</button>
     `);
     const button = release.querySelector("[data-liquid-refresh]");
     const versions = release.querySelector("[data-liquid-versions]");
     const message = release.querySelector("[data-liquid-state]");
     const progress = release.querySelector("[data-liquid-progress]");
-    let ready = false;
-    let restarting = false;
-    function showProgress(value, visible) {
-      progress.hidden = !visible;
-      if (Number.isFinite(value)) progress.value = value;
-      else progress.removeAttribute?.("value");
+    // Share the most recent native state and outstanding action across settings
+    // renders/tabs. Re-opening settings must not resurrect an older status or
+    // unlock a check whose bridge response is still in flight.
+    const store = window.__liquidUpdateUI ||= {
+      info: { revision: -1 }, idle: { revision: -1 },
+      pending: null, hint: "", showCheck: false, timer: null, paint: null,
+    };
+    function isChecking() {
+      // An in-flight bridge request may be served from the native cache.
+      // Only native busy+checking means a real network check is happening.
+      return Boolean(store.info.busy && store.info.checking);
     }
-    let revision = -1;
-    function renderVersion(info) {
-      if (restarting || !info || info.revision < revision) return;
-      revision = info.revision;
-      versions.textContent = `Установлена v${APP_VERSION} · GitHub ${info.latest ? "v" + info.latest : "—"}`;
-      message.textContent = info.message || "Автоматическая проверка при запуске и каждые 6 часов.";
-      ready = Boolean(info.ready);
-      showProgress(info.progress, info.busy || ready);
-      if(info.busy && Number.isFinite(info.progress)) message.textContent += " · " + info.progress + "%";
-      button.disabled = Boolean(info.busy);
-      button.textContent = info.busy ? "Обновление…" : ready ? "Перезапустить" : "Проверить";
+    function updateUI() {
+      if (isChecking()) {
+        if (!store.showCheck && store.timer === null) {
+          // Fast checks finish with a timestamp and no intermediate label flash.
+          store.timer = setTimeout(() => {
+            store.timer = null;
+            if (isChecking()) {
+              store.showCheck = true;
+              store.paint?.();
+            }
+          }, 180);
+        }
+      } else {
+        if (store.timer !== null) clearTimeout(store.timer);
+        store.timer = null;
+        store.showCheck = false;
+      }
+      store.paint?.();
+    }
+    function acceptVersion(info) {
+      if (!info || !Number.isFinite(info.revision) || info.revision <= store.info.revision) return;
+      store.info = info;
+      if (!info.busy) store.idle = info;
+      store.hint = "";
+      updateUI();
+    }
+    function paint() {
+      const info = store.info;
+      const pending = store.pending;
+      const checking = isChecking();
+      const fastCheck = checking && !store.showCheck;
+      const shown = fastCheck ? store.idle : info;
+      const active = !!(pending || info.busy);
+      const actionWaiting = pending && info.revision <= pending.before;
+      const visualActive = (info.busy || actionWaiting && pending?.kind !== "check" || pending?.kind === "restart") && !fastCheck;
+      const loading = !checking && (info.busy || pending?.kind === "download" && actionWaiting);
+      const restart = pending?.kind === "restart";
+      const progressValue = loading
+        ? (Number.isFinite(info.progress) ? info.progress : pending?.kind === "download" && !info.busy ? 0 : null)
+        : null;
+      if (button.getAttribute("aria-disabled") !== String(active)) {
+        button.setAttribute("aria-disabled", String(active));
+      }
+      if (visualActive) button.setAttribute("data-liquid-working", "");
+      else button.removeAttribute("data-liquid-working");
+      progress.hidden = !Number.isFinite(progressValue);
+      if (!progress.hidden) progress.value = progressValue;
+      else progress.removeAttribute("value");
+
+      const latest = info.latest || store.idle.latest;
+      const versionLabel = `Установлена v${APP_VERSION} · GitHub ${latest ? "v" + latest : "—"}`;
+      if (versions.textContent !== versionLabel) versions.textContent = versionLabel;
+      if (versions.title !== versionLabel) versions.title = versionLabel;
+      let status = shown.message || "Автоматическая проверка при запуске. Скачивание вручную.";
+      // A cached check publishes the last actual outcome and timestamp unchanged.
+      // Never replace the result with a countdown/warning or fake a new timestamp.
+      if (checking && store.showCheck) status = "Проверка GitHub…";
+      else if (restart) status = "Перезапускаем плеер для установки…";
+      else if (loading && !info.busy) status = "Подготовка загрузки…";
+      if (info.busy && Number.isFinite(info.progress)) status += " · " + info.progress + "%";
+      let statusTitle = status;
+      if (Number.isFinite(shown.checked_at) && shown.checked_at > 0 && !shown.busy &&
+          (!checking || fastCheck) && !restart && !loading && !shown.ready && !Number.isFinite(shown.progress)) {
+        const time = new Date(shown.checked_at).toLocaleTimeString("ru-RU", {hour:"2-digit",minute:"2-digit",second:"2-digit"});
+        statusTitle += " · Последняя успешная проверка: " + time;
+        status += " · " + time;
+      }
+      const messageText = store.hint || status;
+      const messageTitle = store.hint || statusTitle;
+      if (message.textContent !== messageText) message.textContent = messageText;
+      if (message.title !== messageTitle) message.title = messageTitle;
+
+      const buttonText = restart ? "Установка…" : checking && store.showCheck ? "Проверка…"
+        : loading ? (Number.isFinite(progressValue) ? "Загрузка…" : "Проверка…")
+        : shown.ready ? "Перезапустить" : shown.available ? "Скачать" : "Проверить";
+      if (button.textContent !== buttonText) button.textContent = buttonText;
+    }
+    store.paint = paint;
+    window.__liquidVersion = acceptVersion;
+    async function loadVersion() {
+      const response = await window.__ytmFeatures.getAppStatus();
+      const info = JSON.parse(response.body).liquid;
+      if (!info) throw new Error();
+      acceptVersion(info);
     }
     async function refreshVersion(manual) {
+      if (manual && (store.pending || store.info.busy)) return;
+      const before = store.info.revision;
+      let action = null;
+      if (manual) {
+        const info = store.info;
+        action = {
+          kind: info.ready ? "restart" : info.available && info.latest ? "download" : "check",
+          before,
+        };
+        store.pending = action;
+        store.hint = "";
+        updateUI();
+      }
       try {
-        if (manual) {
-          button.disabled = true;
-          if(ready) {
-            restarting = true;
-            showProgress(null,true);
-            button.textContent = "Установка…";
-            message.textContent = "Установка при выходе · Перезапуск плеера…";
-            await new Promise(resolve=>setTimeout(resolve,220));
-            await window.__ytmFeatures.triggerAction("restart_release");
-            return;
-          }
-          showProgress(null,true);
-          button.textContent = "Проверка…";
-          message.textContent = "Проверка GitHub…";
-          await window.__ytmFeatures.triggerAction("refresh_release");
+        if (action) {
+          await window.__ytmFeatures.triggerAction(action.kind === "restart" ? "restart_release"
+            : action.kind === "download" ? "download_release:" + store.info.latest : "refresh_release");
+          if (action.kind === "restart") return;
         }
-        const response = await window.__ytmFeatures.getAppStatus();
-        const info = JSON.parse(response.body).liquid;
-        if (!info) throw new Error();
-        renderVersion(info);
-      } catch {
-        button.disabled = false;
-        restarting = false;
-        showProgress(null,false);
-        button.textContent = ready ? "Перезапустить" : "Проверить";
-        message.textContent = ready ? "Для установки закройте плеер через трей." : "Не удалось получить состояние обновления.";
+        await loadVersion();
+      } catch (error) {
+        if (store.info.revision <= before || action?.kind === "restart") {
+          store.hint = action?.kind === "restart" ? "Не удалось перезапустить плеер."
+            : error?.message || "Не удалось получить состояние обновления. Повторите проверку.";
+        }
+        if (store.pending === action) store.pending = null;
+      } finally {
+        if (action?.kind !== "restart" && store.pending === action) store.pending = null;
+        updateUI();
       }
     }
-    renderVersion({ revision: -1 });
+    paint();
     button.addEventListener("click", () => refreshVersion(true));
     group.appendChild(release);
-    window.__liquidVersion = renderVersion;
     refreshVersion(false);
 
     // clear cache
@@ -1356,6 +1484,7 @@
   }
 
   function openSettingsScreen() {
+    window.__liquidDismissUpdateNotice?.();
     isOpen = true;
     searchQuery = "";
     renderModal();
@@ -1365,11 +1494,18 @@
   }
 
   window.__ytmOpenSettings = openSettingsScreen;
+  // Explicit navigation from the update micro-notice, never a download action.
+  window.__ytmOpenUpdateSettings = () => {
+    activeTab = "system";
+    storeTab(activeTab);
+    openSettingsScreen();
+  };
 
   function closeSettingsScreen() {
     isOpen = false;
     const modal = document.getElementById(MODAL_ID);
     if (modal) modal.classList.remove("open");
+    window.__liquidUpdateNoticeReady?.();
   }
 
   function toggleSettingsScreen() {

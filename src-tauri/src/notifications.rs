@@ -155,6 +155,7 @@ mod tests {
             url: None,
             cover_url: None,
             elapsed_seconds: None,
+            clock: None,
             duration_seconds: None,
         }
     }
@@ -240,6 +241,7 @@ mod tests {
             url: None,
             cover_url: None,
             elapsed_seconds: None,
+            clock: None,
             duration_seconds: None,
         };
 

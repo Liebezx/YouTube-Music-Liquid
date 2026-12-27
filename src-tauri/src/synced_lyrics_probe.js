@@ -11,7 +11,10 @@
   const STAR_KEY = "ytmd-sl-starred-";
   const CACHE_LIMIT = 8;
   const CACHE = new Map();
+  // Bound cached successful line translations; reuse across rerenders/tracks.
+  const TRANSLATION_LINE_LIMIT = 1024;
   const TRANSLATION_CACHE = new Map();
+  const TRANSLATION_PENDING = new Map();
 
   let headerObserver = null;
   let observedHeader = null;
@@ -25,7 +28,6 @@
   let currentLineOffsets = null;
   let cachedContainerHeight = 0;
   let resizeObserver = null;
-  let scrollRafId = 0;
   let currentProvider = PROVIDERS[0];
   let manuallySwitched = false;
   let renderVersion = 0;
@@ -37,6 +39,7 @@
   let boundMedia = null;
   let isPointerSelecting = false;
   let pointerEndListener = null;
+  let lyricsScrollbarNodes = [];
 
   const state = () => CACHE.get(activeTrack?.videoId)?.providers || null;
   const config = () => runtime.config || {};
@@ -56,13 +59,15 @@ html[data-ytm-lyrics-tab-active="true"] ytmusic-player-page ytmusic-tab-renderer
 }
 
 html[data-ytm-lyrics-tab-active="true"] [data-ytm-lyrics-host="true"] > #${CONTAINER_ID},
-html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID},
-ytmusic-tab-renderer[page-type='MUSIC_PAGE_TYPE_TRACK_LYRICS'] > #${CONTAINER_ID} {
+html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} {
   display: flex !important;
   flex-direction: column !important;
-  height: 100% !important;
+  flex: 1 1 0 !important;
+  height: 0 !important;
   min-height: 0 !important;
+  max-height: 100% !important;
   width: 100% !important;
+  overflow: clip !important;
   box-sizing: border-box !important;
   position: relative !important;
   z-index: 10 !important;
@@ -71,14 +76,43 @@ ytmusic-tab-renderer[page-type='MUSIC_PAGE_TYPE_TRACK_LYRICS'] > #${CONTAINER_ID
   user-select: text !important;
 }
 
-html[data-ytm-lyrics-tab-active="true"] [data-ytm-lyrics-host="true"],
-ytmusic-tab-renderer[page-type='MUSIC_PAGE_TYPE_TRACK_LYRICS'],
-#tab-renderer[page-type='MUSIC_PAGE_TYPE_TRACK_LYRICS'] {
-  scrollbar-width: none !important;
+/* The tab headers reserve their natural height; the entire nested renderer
+   chain takes only the remaining space. Override the native/titlebar
+   #side-panel #tab-renderer rules only on our marked active branch. */
+html[data-ytm-lyrics-tab-active="true"] #side-panel[data-ytm-lyrics-scrollbar="true"] {
   display: flex !important;
   flex-direction: column !important;
-  height: 100% !important;
   min-height: 0 !important;
+}
+html[data-ytm-lyrics-tab-active="true"] #side-panel[data-ytm-lyrics-scrollbar="true"] > :is(#tabs, tp-yt-paper-tabs, #tab-header) {
+  flex: 0 0 auto !important;
+}
+html[data-ytm-lyrics-tab-active="true"] #side-panel[data-ytm-lyrics-scrollbar="true"] :is([data-ytm-lyrics-scrollbar="true"], #tab-renderer[data-ytm-lyrics-scrollbar="true"]),
+html[data-ytm-lyrics-tab-active="true"] [data-ytm-lyrics-host="true"] {
+  display: flex !important;
+  flex-direction: column !important;
+  flex: 1 1 0 !important;
+  height: 0 !important;
+  min-height: 0 !important;
+  max-height: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+}
+
+/* On narrow windows the titlebar layout intentionally stacks art and text.
+   Fit both rows inside the available height, rather than its usual 260px
+   minimum that would make the entire player page scroll. */
+@container liquid-player (width < 640px) {
+  html[data-ytm-lyrics-tab-active="true"] .content[data-ytm-lyrics-scrollbar="true"] > #main-panel {
+    height: min(var(--compact-art), 36%) !important;
+  }
+  html[data-ytm-lyrics-tab-active="true"] .content[data-ytm-lyrics-scrollbar="true"] > #side-panel[data-ytm-lyrics-scrollbar="true"] {
+    height: max(0px, calc(100% - min(var(--compact-art), 36%) - var(--panel-gap))) !important;
+    max-height: 100% !important;
+  }
+  html[data-ytm-lyrics-tab-active="true"] .video-toggle-force-hide .content[data-ytm-lyrics-scrollbar="true"] > #side-panel[data-ytm-lyrics-scrollbar="true"] {
+    height: 100% !important;
+  }
 }
 
 #tabsContent > tp-yt-paper-tab,
@@ -307,9 +341,11 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
 .lyrics-renderer {
   display: flex !important;
   flex-direction: column !important;
-  height: 100% !important;
+  flex: 1 1 0 !important;
+  height: 0 !important;
   min-height: 0 !important;
   width: 100% !important;
+  overflow: clip !important;
 }
 
 .lyrics-picker-sticky {
@@ -426,18 +462,48 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
 }
 
 .synced-lyrics-vlist {
-  flex: 1 1 auto !important;
+  flex: 1 1 0 !important;
   display: block !important;
-  height: 100% !important;
+  height: 0 !important;
   min-height: 0 !important;
   overflow-y: auto !important;
   overflow-x: hidden !important;
-  scrollbar-width: none !important;
-  padding: 18px 18px 44vh 14px !important;
+  overscroll-behavior-y: contain !important;
+  padding: 0 18px 0 14px !important;
   box-sizing: border-box !important;
   contain: layout style !important;
 }
-.synced-lyrics-vlist::-webkit-scrollbar { display: none; }
+/* Scrollable spacers preserve centering even in a very short lyric viewport;
+   large vertical padding would set a minimum box size and overflow the pane. */
+.synced-lyrics-vlist::before,
+.synced-lyrics-vlist::after { content: ""; display: block; pointer-events: none; }
+.synced-lyrics-vlist::before { height: 18px; }
+.synced-lyrics-vlist::after { height: 44vh; }
+
+/* Only the active host's ancestor chain is locked. The ID-specific selector
+   also wins over the titlebar's !important auto-overflow rules. The actual
+   lyric list remains the single scroll owner. Never apply to html/body. */
+/* Liquid's existing scrollbar overrides are in this named layer. Important
+   layered declarations outrank unlayered ones, so use the same layer. */
+@layer ytm-liquid {
+html[data-ytm-lyrics-tab-active="true"] :is([data-ytm-lyrics-scrollbar="true"], #side-panel #tab-renderer[data-ytm-lyrics-scrollbar="true"]) {
+  overflow: clip !important;
+  overscroll-behavior: none !important;
+  min-height: 0 !important;
+}
+html[data-ytm-lyrics-tab-active="true"] [data-ytm-lyrics-scrollbar="true"],
+html[data-ytm-lyrics-tab-active="true"] #side-panel #tab-renderer[data-ytm-lyrics-scrollbar="true"],
+html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist {
+  scrollbar-width: none !important;
+}
+html[data-ytm-lyrics-tab-active="true"] [data-ytm-lyrics-scrollbar="true"]::-webkit-scrollbar,
+html[data-ytm-lyrics-tab-active="true"] #side-panel #tab-renderer[data-ytm-lyrics-scrollbar="true"]::-webkit-scrollbar,
+html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+}
 
 .synced-lyrics-vlist.is-plain .text-lyrics {
   filter: none !important;
@@ -669,25 +735,7 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
   text-shadow: 0 0 12px var(--theme-lyrics-glow-outer, rgba(255, 255, 255, 0.35));
   transition-delay: 0s !important;
 }
-.synced-line .seek-hint-icon {
-  position: absolute;
-  left: 2px;
-  top: 50%;
-  transform: translateY(-50%) scale(0.8);
-  opacity: 0;
-  transition: opacity 0.15s ease, transform 0.15s ease;
-  color: rgba(255, 255, 255, 0.6);
-  pointer-events: none;
-  display: flex;
-  align-items: center;
-}
-.synced-line:hover .seek-hint-icon {
-  opacity: 0.8;
-  transform: translateY(-50%) scale(1);
-}
-.synced-line.current .seek-hint-icon {
-  display: none !important;
-}
+
 
 .synced-line.instrumental .text-lyrics {
   opacity: 0.45;
@@ -758,7 +806,7 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
       } else {
         document.addEventListener("DOMContentLoaded", () => {
           const t = document.head || document.documentElement || document.body;
-          if (t && !document.getElementById(STYLE_ID)) t.appendChild(style);
+          if (running && t && !document.getElementById(STYLE_ID)) t.appendChild(style);
         }, { once: true });
       }
     }
@@ -771,8 +819,7 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
     ));
   }
 
-  function getLyricsTabHeader() {
-    const tabs = getTabHeaders();
+  function getLyricsTabHeader(tabs = getTabHeaders()) {
     for (const tab of tabs) {
       if (/lyrics|текст|слова|тексти|paroles|songtext|letra|testo|歌詞|가사/i.test(tab.textContent || "")) return tab;
     }
@@ -787,27 +834,57 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
   }
 
   function isLyricsTabSelected() {
-    const tabs = getTabHeaders();
     const layout = document.querySelector("#layout, ytmusic-app-layout");
     if (
       layout &&
       typeof layout.hasAttribute === "function" &&
-      !layout.hasAttribute("player-page-open") &&
-      tabs.length > 0
+      !layout.hasAttribute("player-page-open")
     ) {
       return false;
     }
-    const header = getLyricsTabHeader();
-    if (header) {
-      if (isTabHeaderSelected(header)) return true;
-      // If another tab header IS explicitly selected (e.g. Up Next / Comments / Related), Lyrics is definitely not active
-      if (tabs.some(isTabHeaderSelected)) return false;
-    }
-    if (tabs.length > 0 && tabs.some(isTabHeaderSelected)) return false;
+    const tabs = getTabHeaders();
+    if (isTabHeaderSelected(getLyricsTabHeader(tabs))) return true;
+    if (tabs.some(isTabHeaderSelected)) return false;
     return Boolean(document.querySelector('[page-type="MUSIC_PAGE_TYPE_TRACK_LYRICS"]'));
   }
 
+  function clearLyricsScrollbars() {
+    for (const node of lyricsScrollbarNodes) node.removeAttribute?.("data-ytm-lyrics-scrollbar");
+    lyricsScrollbarNodes = [];
+  }
+
+  function syncLyricsScrollbars(host) {
+    // The titlebar layout has a second scrollable .content above #side-panel.
+    // Include the exact active branch through that player-page, never its
+    // navigation/layout ancestors or siblings (cover, queue, comments).
+    const nodes = [host];
+    let boundary = 0;
+    for (let node = host.parentElement; node; node = node.parentElement) {
+      if (node === document.body || node === document.documentElement) break;
+      nodes.push(node);
+      if (node.id === "side-panel") boundary = nodes.length - 1;
+      if (node.tagName === "YTMUSIC-PLAYER-PAGE" || node.id === "player-page") {
+        boundary = nodes.length - 1;
+        break;
+      }
+    }
+    nodes.splice(boundary + 1);
+    if (nodes.length === lyricsScrollbarNodes.length &&
+        nodes.every((node, index) => node === lyricsScrollbarNodes[index])) return;
+    clearLyricsScrollbars();
+    lyricsScrollbarNodes = nodes;
+    for (const node of nodes) {
+      // Repair stale outer scroll positions left by the previous layout before
+      // clipping these wrappers; never touch the separate lyric list offset.
+      if (node.scrollTop) node.scrollTop = 0;
+      node.setAttribute?.("data-ytm-lyrics-scrollbar", "true");
+    }
+  }
+
   function clearLyricsHosts() {
+    // Also clean a detached/replaced host, not just elements still in document.
+    lyricsScrollbarNodes[0]?.removeAttribute?.("data-ytm-lyrics-host");
+    clearLyricsScrollbars();
     const hosts = document.querySelectorAll?.("[data-ytm-lyrics-host]");
     if (hosts) {
       for (const h of hosts) h.removeAttribute("data-ytm-lyrics-host");
@@ -815,11 +892,14 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
   }
 
   function syncTabVisibility() {
-    const selected = isLyricsTabSelected();
-    if (document?.documentElement?.dataset) {
-      document.documentElement.dataset.ytmLyricsTabActive = selected ? "true" : "false";
-    }
+    const selected = running && isLyricsTabSelected();
+    const root = document.documentElement;
+    const value = String(selected);
+    if (root?.dataset && root.dataset.ytmLyricsTabActive !== value) root.dataset.ytmLyricsTabActive = value;
     if (!selected) {
+      stopUpdateInterval();
+      resizeObserver?.disconnect();
+      resizeObserver = null;
       clearLyricsHosts();
       const existing = document.getElementById(CONTAINER_ID);
       if (existing) existing.remove();
@@ -831,9 +911,8 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
     return selected;
   }
 
+  // Called only after ensureContainer has verified the active pane.
   function getLyricsTabRenderer() {
-    const selected = syncTabVisibility();
-    if (!selected) return null;
     return document.querySelector(
       'ytmusic-tab-renderer[page-type="MUSIC_PAGE_TYPE_TRACK_LYRICS"], #tab-renderer > ytmusic-tab-renderer[page-type="MUSIC_PAGE_TYPE_TRACK_LYRICS"], #tab-renderer[page-type="MUSIC_PAGE_TYPE_TRACK_LYRICS"], ytmusic-player-page ytmusic-tab-renderer[page-type="MUSIC_PAGE_TYPE_TRACK_LYRICS"], ytmusic-player-page #tab-renderer, #side-panel #tab-renderer, ytmusic-player-page ytmusic-tab-renderer'
     );
@@ -1438,6 +1517,7 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
       clearLyricsHosts();
       tabRenderer.setAttribute?.("data-ytm-lyrics-host", "true");
     }
+    syncLyricsScrollbars(tabRenderer);
     if (!container) {
       container = document.createElement("div");
       container.id = CONTAINER_ID;
@@ -1463,11 +1543,13 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
   }
 
   function onTabStateChanged() {
+    if (!running) return;
     const prev = document?.documentElement?.dataset?.ytmLyricsTabActive === "true";
     const next = syncTabVisibility();
     if (next) {
       ensureActiveTrackSynced();
       if (!prev || !document.getElementById(CONTAINER_ID)) render();
+      else updateCurrentLine(true);
     }
     ensureUpdateIntervalRunning();
   }
@@ -1557,16 +1639,21 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
         targetTop = currentLineElements[index]?.offsetTop || 0;
       }
       const cHeight = cachedContainerHeight || vlist.clientHeight || 400;
-      const top = targetTop - cHeight * 0.38;
-      isProgrammaticScroll = true;
-      if (programmaticScrollTimer) window.clearTimeout(programmaticScrollTimer);
+      const maxScroll = Number.isFinite(vlist.scrollHeight) && Number.isFinite(vlist.clientHeight)
+        ? Math.max(0, vlist.scrollHeight - vlist.clientHeight) : Infinity;
+      const top = Math.min(maxScroll, Math.max(0, targetTop - cHeight * 0.38));
       const focused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
       const actualBehavior = isInitialTrackScroll || !focused ? "instant" : behavior;
       isInitialTrackScroll = false;
+      // Both a shared clock event and its originating media seek may arrive.
+      // A second explicit center at the same offset should be a no-op.
+      if (actualBehavior === "instant" && Math.abs(vlist.scrollTop - top) < 1) return;
+      isProgrammaticScroll = true;
+      if (programmaticScrollTimer) window.clearTimeout(programmaticScrollTimer);
       if (typeof vlist.scrollTo === "function") {
-        vlist.scrollTo({ top: Math.max(0, top), behavior: actualBehavior });
+        vlist.scrollTo({ top, behavior: actualBehavior });
       } else {
-        vlist.scrollTop = Math.max(0, top);
+        vlist.scrollTop = top;
       }
       programmaticScrollTimer = window.setTimeout(() => {
         isProgrammaticScroll = false;
@@ -1593,11 +1680,8 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
     const current = state()?.[currentProvider]?.data?.lines;
     if (!current?.length) return;
 
-    const player = getPlayer();
-    const currentTimeSec = typeof player?.getCurrentTime === "function"
-      ? player.getCurrentTime()
-      : (runtime.media()?.currentTime || 0);
-    const currentTimeMs = currentTimeSec * 1000;
+    const currentTimeMs = lyricsPositionMs();
+    if (currentTimeMs === null) return;
     const currentIndex = lineAt(renderedTimes, currentTimeMs, lastCurrentIndex);
     scrollToLineIndex(currentIndex);
   }
@@ -1636,13 +1720,12 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
 
   function render() {
     if (!running) return;
+    // Loading, plain, error and missing sheets have no timed row to update.
+    // Only a completed timed render rearms the ticker.
+    stopUpdateInterval();
     if (resizeObserver) {
       resizeObserver.disconnect();
       resizeObserver = null;
-    }
-    if (scrollRafId) {
-      window.cancelAnimationFrame(scrollRafId);
-      scrollRafId = 0;
     }
     currentLineElements = [];
     renderedTimes = [];
@@ -1864,8 +1947,8 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
   }
 
   function appendTranslationNodes(lineElements, texts, translations) {
-    for (let i = 0; i < lineElements.length; i++) {
-      const tr = translations[i];
+    let inserted = false;
+    for (const [i, tr] of translations) {
       if (!tr) continue;
       const textEl = lineElements[i];
       if (!textEl || textEl.querySelector?.(".lyrics-translation")) continue;
@@ -1876,45 +1959,93 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
       span.className = "lyrics-translation";
       span.textContent = tr;
       textEl.appendChild(span);
+      inserted = true;
     }
+    return inserted;
+  }
+
+  const translationKey = (lang, line) => JSON.stringify([lang, line]);
+
+  function cacheTranslation(key, value) {
+    if (!TRANSLATION_CACHE.has(key) && TRANSLATION_CACHE.size >= TRANSLATION_LINE_LIMIT) {
+      TRANSLATION_CACHE.delete(TRANSLATION_CACHE.keys().next().value);
+    }
+    TRANSLATION_CACHE.set(key, value);
+  }
+
+  // A rerender can share pending translations, even if the new line list is
+  // reordered/overlapping. Store only successful lines, never transient failures.
+  async function resolveTranslationChunk(targetLang, lines) {
+    const tasks = new Set();
+    const missing = [];
+    for (const line of lines) {
+      const key = translationKey(targetLang, line);
+      if (TRANSLATION_CACHE.has(key)) continue;
+      const pending = TRANSLATION_PENDING.get(key);
+      if (pending) tasks.add(pending);
+      else missing.push(line);
+    }
+    if (missing.length) {
+      const task = Promise.resolve().then(() => runtime.translate(targetLang, missing))
+        .then(res => {
+          if (!res?.body) return false;
+          const parsed = JSON.parse(res.body);
+          const list = Array.isArray(parsed?.translations) ? parsed.translations : [];
+          for (let i = 0; i < missing.length; i++) {
+            const value = typeof list[i] === "string" ? list[i].trim() : "";
+            if (value) cacheTranslation(translationKey(targetLang, missing[i]), value);
+          }
+          return true;
+        })
+        .catch(() => false)
+        .finally(() => {
+          for (const line of missing) {
+            const key = translationKey(targetLang, line);
+            if (TRANSLATION_PENDING.get(key) === task) TRANSLATION_PENDING.delete(key);
+          }
+        });
+      for (const line of missing) TRANSLATION_PENDING.set(translationKey(targetLang, line), task);
+      tasks.add(task);
+    }
+    const results = await Promise.all(tasks);
+    return results.every(Boolean);
   }
 
   async function translateRenderedLines(lineElements, texts, version = renderVersion, epoch = currentTrackEpoch, onDone = null) {
-    if (config().lyrics_translation === false || typeof runtime.translate !== "function") {
-      return;
-    }
+    if (config().lyrics_translation === false || typeof runtime.translate !== "function") return;
     const targetLang = detectTargetLanguage();
-    const uniqueLines = [];
     const uniqueToIndices = new Map();
     for (let i = 0; i < texts.length; i++) {
       const normalized = clean(texts[i]);
       if (!needsTranslation(normalized, targetLang)) continue;
-      let list = uniqueToIndices.get(normalized);
-      if (!list) {
-        list = [];
-        uniqueToIndices.set(normalized, list);
-        uniqueLines.push(normalized);
+      let indices = uniqueToIndices.get(normalized);
+      if (!indices) uniqueToIndices.set(normalized, indices = []);
+      indices.push(i);
+    }
+    if (!uniqueToIndices.size) return;
+    const isCurrent = () => version === renderVersion && epoch === currentTrackEpoch && config().lyrics_translation !== false;
+    const display = (lines) => {
+      if (!isCurrent()) return;
+      const mapped = new Map();
+      for (const line of lines) {
+        const value = TRANSLATION_CACHE.get(translationKey(targetLang, line));
+        if (!value) continue;
+        for (const i of uniqueToIndices.get(line) || []) mapped.set(i, value);
       }
-      list.push(i);
-    }
-    if (!uniqueLines.length) return;
-
-    const cacheKey = `${targetLang}|${activeTrack?.videoId || ""}|${uniqueLines.length}|${uniqueLines[0]}`;
-    const cached = TRANSLATION_CACHE.get(cacheKey);
-    if (cached && cached.some(Boolean)) {
-      if (version !== renderVersion || epoch !== currentTrackEpoch) return;
-      appendTranslationNodes(lineElements, texts, cached);
-      if (typeof onDone === "function") onDone();
-      return;
-    }
-
-    // Batch unique lines under WebView2/Chromium document.title 4KB limit (~1400 JSON chars / 16 lines max per bridge call)
+      if (mapped.size && appendTranslationNodes(lineElements, texts, mapped) && typeof onDone === "function") onDone();
+    };
+    const lines = [...uniqueToIndices.keys()];
+    display(lines);
+    if (!isCurrent()) return;
+    const misses = lines.filter(line => !TRANSLATION_CACHE.has(translationKey(targetLang, line)));
+    if (!misses.length) return;
+    // Same bridge batch constraints as before.
     const chunks = [];
     let currentChunk = [];
     let currentLen = 0;
-    for (const line of uniqueLines) {
+    for (const line of misses) {
       const lineCost = line.length + 4;
-      if (currentChunk.length >= 16 || (currentChunk.length > 0 && currentLen + lineCost > 1400)) {
+      if (currentChunk.length >= 16 || (currentChunk.length && currentLen + lineCost > 1400)) {
         chunks.push(currentChunk);
         currentChunk = [];
         currentLen = 0;
@@ -1923,45 +2054,12 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
       currentLen += lineCost;
     }
     if (currentChunk.length) chunks.push(currentChunk);
-
-    const mapped = new Array(texts.length).fill(null);
-    let anyTranslated = false;
-
-    try {
-      for (const chunk of chunks) {
-        if (version !== renderVersion || epoch !== currentTrackEpoch) return;
-        const res = await runtime.translate(targetLang, chunk);
-        if (version !== renderVersion || epoch !== currentTrackEpoch || !res?.body) return;
-        const parsed = JSON.parse(res.body);
-        const list = Array.isArray(parsed?.translations) ? parsed.translations : [];
-        const chunkMapped = new Array(texts.length).fill(null);
-        let chunkHasAny = false;
-        for (let k = 0; k < chunk.length; k++) {
-          const val = typeof list[k] === "string" && list[k].trim() ? list[k].trim() : null;
-          if (!val) continue;
-          const indices = uniqueToIndices.get(chunk[k]) || [];
-          for (const idx of indices) {
-            mapped[idx] = val;
-            chunkMapped[idx] = val;
-          }
-          chunkHasAny = true;
-          anyTranslated = true;
-        }
-        if (chunkHasAny) {
-          appendTranslationNodes(lineElements, texts, chunkMapped);
-          if (typeof onDone === "function") onDone();
-        }
-      }
-    } catch {
-      return;
-    }
-
-    if (anyTranslated) {
-      if (TRANSLATION_CACHE.size >= CACHE_LIMIT) {
-        const oldest = TRANSLATION_CACHE.keys().next().value;
-        if (oldest) TRANSLATION_CACHE.delete(oldest);
-      }
-      TRANSLATION_CACHE.set(cacheKey, mapped);
+    for (const chunk of chunks) {
+      if (!isCurrent()) return;
+      const ok = await resolveTranslationChunk(targetLang, chunk);
+      if (!isCurrent()) return;
+      display(chunk);
+      if (!ok) return;
     }
   }
 
@@ -2042,12 +2140,6 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
       lineEl.dataset.index = String(index);
       lineEl.dataset.timeMs = String(line.timeInMs ?? 0);
 
-      if (!isInstrumental) {
-        const seekHint = document.createElement("span");
-        seekHint.className = "seek-hint-icon";
-        seekHint.innerHTML = `<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>`;
-        lineEl.appendChild(seekHint);
-      }
 
       const text = document.createElement("div");
       text.className = "text-lyrics";
@@ -2094,11 +2186,26 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
       currentLineOffsets = offsets;
     };
 
-    if (typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(measureOffsets);
-    } else {
-      measureOffsets();
-    }
+    // The translation bridge can finish several chunks before the next paint.
+    // Measure the final DOM once; don't let a stale sheet scroll its replacement.
+    let measureQueued = false;
+    let centerAfterMeasure = false;
+    const queueMeasure = (center = false) => {
+      centerAfterMeasure ||= center;
+      if (measureQueued) return;
+      measureQueued = true;
+      const flush = () => {
+        measureQueued = false;
+        if (version !== renderVersion || target.isConnected === false) return;
+        const recenter = centerAfterMeasure;
+        centerAfterMeasure = false;
+        measureOffsets();
+        if (recenter) scrollToActiveLine();
+      };
+      if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(flush);
+      else flush();
+    };
+    queueMeasure();
 
     if (typeof ResizeObserver === "function") {
       resizeObserver = new ResizeObserver(() => {
@@ -2107,19 +2214,10 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
       resizeObserver.observe(target);
     }
 
-    updateCurrentLine();
+    updateCurrentLine(true, true);
+    ensureUpdateIntervalRunning();
 
-    translateRenderedLines(lineTextElements, lineRawTexts, version, currentTrackEpoch, () => {
-      if (typeof window.requestAnimationFrame === "function") {
-        window.requestAnimationFrame(() => {
-          measureOffsets();
-          scrollToActiveLine();
-        });
-      } else {
-        measureOffsets();
-        scrollToActiveLine();
-      }
-    });
+    translateRenderedLines(lineTextElements, lineRawTexts, version, currentTrackEpoch, () => queueMeasure(true));
   }
 
   function seekToLine(timeInMs, lineEl) {
@@ -2135,17 +2233,23 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
       userScrollTimeout = null;
     }
     updateSyncButtonVisibility();
-    const timeSec = Math.max(0, (timeInMs + 10) / 1000);
-    const player = getPlayer();
-    if (typeof player?.seekTo === "function") {
-      try { player.seekTo(timeSec, true); } catch {}
+    const targetMs = Math.max(0, timeInMs + 10);
+    if (typeof window.__ytmRequestSeek === "function") {
+      // Share the pending seek target with the tray, player and lyrics. Do not
+      // send a second seek while YouTube is still resolving the first.
+      try { window.__ytmRequestSeek(targetMs); } catch {}
+    } else {
+      const player = getPlayer();
+      let sent = false;
+      if (typeof player?.seekTo === "function") {
+        try { player.seekTo(targetMs / 1000, true); sent = true; } catch {}
+      }
+      const media = runtime.media() || document.querySelector("video, audio");
+      if (!sent && media) {
+        try { media.currentTime = targetMs / 1000; } catch {}
+      }
     }
-    const media = runtime.media() || document.querySelector("video, audio");
-    if (media) {
-      try { media.currentTime = timeSec; } catch {}
-    }
-    lastCurrentIndex = -1;
-    updateCurrentLine();
+    updateCurrentLine(true, true);
   }
 
   function stopUpdateInterval() {
@@ -2156,7 +2260,7 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
   }
 
   function shouldKeepTicking() {
-    if (!running) return false;
+    if (!running || !currentLineElements.length) return false;
     if (typeof document !== "undefined" && document.hidden) return false;
     if (document?.documentElement?.dataset?.ytmLyricsTabActive === "false") return false;
     const media = boundMedia || runtime.media();
@@ -2166,14 +2270,30 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
 
   function ensureUpdateIntervalRunning() {
     if (!running) return;
-    if (shouldKeepTicking()) {
-      if (!updateInterval) restartUpdateInterval();
-    } else {
+    if (!shouldKeepTicking()) {
       stopUpdateInterval();
+    } else if (!updateInterval) {
+      updateInterval = window.setInterval(updateCurrentLine, config().lyrics_precise_timing ? 100 : 250);
     }
   }
 
-  function updateCurrentLine() {
+  function lyricsPositionMs() {
+    try {
+      const clock = window.__ytmPlaybackClock?.();
+      if (Number.isFinite(clock?.position_ms) && clock.position_ms >= 0) return clock.position_ms;
+    } catch {}
+    const mediaTime = runtime.media()?.currentTime;
+    if (Number.isFinite(mediaTime) && mediaTime >= 0) return mediaTime * 1000;
+    try {
+      const playerTime = getPlayer()?.getCurrentTime?.();
+      if (Number.isFinite(playerTime) && playerTime >= 0) return playerTime * 1000;
+    } catch {}
+    return null;
+  }
+
+  // Paused playback stops the periodic clock, not the active lyric. Explicit
+  // events and rerenders must still select the line at the confirmed seek time.
+  function updateCurrentLine(force = false, recenter = false) {
     if (typeof document !== "undefined" && document.hidden) {
       stopUpdateInterval();
       return;
@@ -2185,11 +2305,11 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
     const media = runtime.media();
     if (media && (media.paused === true || media.ended === true)) {
       stopUpdateInterval();
-      return;
+      if (!force) return;
     }
     const focused = typeof document?.hasFocus === "function" ? document.hasFocus() : true;
     const nowMs = Date.now();
-    if (!focused && updateCurrentLine._lastUnfocusedAt && nowMs - updateCurrentLine._lastUnfocusedAt < 280) {
+    if (!force && !focused && updateCurrentLine._lastUnfocusedAt && nowMs - updateCurrentLine._lastUnfocusedAt < 280) {
       return;
     }
     updateCurrentLine._lastUnfocusedAt = nowMs;
@@ -2198,60 +2318,44 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
     const current = state()?.[currentProvider]?.data?.lines;
     if (!current?.length || !currentLineElements.length) return;
 
-    const player = getPlayer();
-    const currentTimeSec = typeof player?.getCurrentTime === "function"
-      ? player.getCurrentTime()
-      : (runtime.media()?.currentTime || 0);
-    if (lastCurrentIndex >= 0 && Math.abs(currentTimeSec - (updateCurrentLine._lastSec ?? -1)) < 0.02) {
-      return;
-    }
-    updateCurrentLine._lastSec = currentTimeSec;
-    const currentTimeMs = currentTimeSec * 1000;
+    const currentTimeMs = lyricsPositionMs();
+    if (currentTimeMs === null) return;
     const currentIndex = lineAt(renderedTimes, currentTimeMs, lastCurrentIndex);
-
-    if (currentIndex === lastCurrentIndex) {
-      if (scrollRafId) {
-        window.cancelAnimationFrame(scrollRafId);
-        scrollRafId = 0;
-      }
+    const mayScroll = () => !isUserScrolling && !isPointerSelecting && !hasActiveLyricsSelection();
+    if (currentIndex === lastCurrentIndex &&
+        (currentIndex < 0 || currentLineElements[currentIndex]?.classList.contains("current"))) {
+      // Ordinary ticks, pause, metadata and clock events keep the viewport still.
+      // An explicit seek or restoration may need to center the SAME active row.
+      if (recenter && currentIndex >= 0 && mayScroll()) scrollToLineIndex(currentIndex, "instant");
       return;
     }
+
     const prevIndex = lastCurrentIndex;
-    const applyLineUpdate = () => {
-      scrollRafId = 0;
-      lastCurrentIndex = currentIndex;
-      const clearNeighbor = (idx) => {
-        if (idx >= 0 && currentLineElements[idx]) {
-          currentLineElements[idx].classList.remove("current", "near-current");
-        }
-      };
-      if (prevIndex >= 0) {
-        clearNeighbor(prevIndex - 1);
-        clearNeighbor(prevIndex);
-        clearNeighbor(prevIndex + 1);
-      } else {
-        for (let i = 0; i < currentLineElements.length; i++) {
-          if (i !== currentIndex) {
-            currentLineElements[i].classList.remove("current", "near-current");
-          }
-        }
-      }
-      if (currentIndex >= 0 && currentLineElements[currentIndex]) {
-        currentLineElements[currentIndex].classList.remove("near-current");
-        currentLineElements[currentIndex].classList.add("current");
-        if (currentLineElements[currentIndex - 1]) currentLineElements[currentIndex - 1].classList.add("near-current");
-        if (currentLineElements[currentIndex + 1]) currentLineElements[currentIndex + 1].classList.add("near-current");
-      }
-      if (currentIndex >= 0 && currentLineElements[currentIndex] && !isUserScrolling && !isPointerSelecting && !hasActiveLyricsSelection()) {
-        scrollToLineIndex(currentIndex);
+    lastCurrentIndex = currentIndex;
+    const clearNeighbor = (idx) => {
+      if (idx >= 0 && currentLineElements[idx]) {
+        currentLineElements[idx].classList.remove("current", "near-current");
       }
     };
-
-    if (typeof window.requestAnimationFrame === "function") {
-      if (scrollRafId) window.cancelAnimationFrame(scrollRafId);
-      scrollRafId = window.requestAnimationFrame(applyLineUpdate);
+    if (prevIndex >= 0) {
+      clearNeighbor(prevIndex - 1);
+      clearNeighbor(prevIndex);
+      clearNeighbor(prevIndex + 1);
     } else {
-      applyLineUpdate();
+      for (let i = 0; i < currentLineElements.length; i++) {
+        if (i !== currentIndex) {
+          currentLineElements[i].classList.remove("current", "near-current");
+        }
+      }
+    }
+    if (currentIndex >= 0 && currentLineElements[currentIndex]) {
+      currentLineElements[currentIndex].classList.remove("near-current");
+      currentLineElements[currentIndex].classList.add("current");
+      currentLineElements[currentIndex - 1]?.classList.add("near-current");
+      currentLineElements[currentIndex + 1]?.classList.add("near-current");
+      if (mayScroll()) {
+        scrollToLineIndex(currentIndex, force || recenter ? "instant" : "smooth");
+      }
     }
   }
 
@@ -2261,7 +2365,7 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
 
   const playerVideoDataListener = () => refreshTrack();
   const playerEmptiedListener = () => invalidateActiveTrack();
-  const mediaMetadataListener = () => refreshTrack();
+  const mediaMetadataListener = () => { refreshTrack(); updateCurrentLine(true); };
   const mediaEmptiedListener = () => invalidateActiveTrack();
 
   function bindPlayerListeners() {
@@ -2281,10 +2385,31 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
   const mediaPlayListener = () => {
     if (!running) return;
     ensureUpdateIntervalRunning();
-    updateCurrentLine();
+    updateCurrentLine(true);
+  };
+  const mediaSeekListener = () => {
+    if (!running) return;
+    ensureUpdateIntervalRunning();
+    updateCurrentLine(true, true);
   };
   const mediaPauseListener = () => {
     stopUpdateInterval();
+    updateCurrentLine(true);
+  };
+  const mediaTimeListener = () => {
+    const media = boundMedia || runtime.media();
+    if (media && (media.paused || media.seeking)) updateCurrentLine(true);
+  };
+  let lastClockState = null;
+  let lastSeekEpoch = null;
+  const clockChangeListener = event => {
+    const clock = event?.detail;
+    const seekChanged = lastSeekEpoch !== null && clock?.seek_epoch !== lastSeekEpoch;
+    const seekStarted = clock?.state === "seeking" && lastClockState !== "seeking";
+    const changed = clock?.state !== lastClockState || seekChanged;
+    lastClockState = clock?.state;
+    lastSeekEpoch = clock?.seek_epoch ?? null;
+    updateCurrentLine(changed || clock?.state !== "playing", seekChanged || seekStarted);
   };
 
   function bindMediaListeners() {
@@ -2296,7 +2421,9 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
       boundMedia.removeEventListener("emptied", mediaEmptiedListener);
       boundMedia.removeEventListener("play", mediaPlayListener);
       boundMedia.removeEventListener("playing", mediaPlayListener);
-      boundMedia.removeEventListener("seeked", mediaPlayListener);
+      boundMedia.removeEventListener("seeking", mediaSeekListener);
+      boundMedia.removeEventListener("seeked", mediaSeekListener);
+      boundMedia.removeEventListener("timeupdate", mediaTimeListener);
       boundMedia.removeEventListener("pause", mediaPauseListener);
       boundMedia.removeEventListener("ended", mediaPauseListener);
     }
@@ -2307,18 +2434,12 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
       boundMedia.addEventListener("emptied", mediaEmptiedListener);
       boundMedia.addEventListener("play", mediaPlayListener);
       boundMedia.addEventListener("playing", mediaPlayListener);
-      boundMedia.addEventListener("seeked", mediaPlayListener);
+      boundMedia.addEventListener("seeking", mediaSeekListener);
+      boundMedia.addEventListener("seeked", mediaSeekListener);
+      boundMedia.addEventListener("timeupdate", mediaTimeListener);
       boundMedia.addEventListener("pause", mediaPauseListener);
       boundMedia.addEventListener("ended", mediaPauseListener);
     }
-  }
-
-  function restartUpdateInterval() {
-    window.clearInterval(updateInterval);
-    updateInterval = window.setInterval(
-      updateCurrentLine,
-      config().lyrics_precise_timing ? 100 : 250,
-    );
   }
 
   function invalidateActiveTrack() {
@@ -2382,17 +2503,48 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
     }
   }
 
+  function handleVisibilityChange() {
+    if (!running) return;
+    if (document.hidden) {
+      stopUpdateInterval();
+      return;
+    }
+    refreshTrack();
+    if (getTabHeaders().length > 0 && syncTabVisibility()) {
+      ensureActiveTrackSynced();
+      if (!document.getElementById(CONTAINER_ID)) render();
+    }
+    ensureUpdateIntervalRunning();
+    updateCurrentLine(true, true);
+  }
+
+  function handleTrackChange(event) {
+    // The presence bridge can emit this event for play/pause or metadata updates
+    // on the SAME track. Let refreshTrack compare identities and durations.
+    refreshTrack(false, event?.detail);
+    updateCurrentLine(true);
+  }
+
+  let previousLyricsConfig = null;
+  function lyricsConfigSignature() {
+    const c = config();
+    return JSON.stringify([c.lyrics_auto_sync, c.lyrics_line_effect, c.lyrics_precise_timing,
+      c.lyrics_romanization, c.lyrics_show_timecodes, c.lyrics_translation, c.lyrics_show_inexact]);
+  }
+
   function start() {
     if (running) return;
     running = true;
+    previousLyricsConfig = lyricsConfigSignature();
     installStyle();
     setupHeaderObserver();
     refreshTrack();
 
     bindPlayerListeners();
 
-    trackEventListener = (event) => refreshTrack(true, event?.detail);
+    trackEventListener = handleTrackChange;
     window.addEventListener("ytm-track-change", trackEventListener);
+    window.addEventListener("ytm-clock-change", clockChangeListener);
 
     pointerEndListener = () => { isPointerSelecting = false; };
     window.addEventListener("mouseup", pointerEndListener, { passive: true });
@@ -2407,7 +2559,6 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
     };
     document.addEventListener("yt-navigate-finish", navigateListener);
 
-    restartUpdateInterval();
     trackPollInterval = window.setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       bindPlayerListeners();
@@ -2418,24 +2569,7 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
       ensureUpdateIntervalRunning();
     }, 15000);
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-      visibilityListener = () => {
-        if (!running) return;
-        if (document.hidden) {
-          stopUpdateInterval();
-          if (scrollRafId) {
-            window.cancelAnimationFrame(scrollRafId);
-            scrollRafId = 0;
-          }
-        } else {
-          refreshTrack();
-          if (getTabHeaders().length > 0 && syncTabVisibility()) {
-            ensureActiveTrackSynced();
-            if (!document.getElementById(CONTAINER_ID)) render();
-          }
-          ensureUpdateIntervalRunning();
-          updateCurrentLine();
-        }
-      };
+      visibilityListener = handleVisibilityChange;
       document.addEventListener("visibilitychange", visibilityListener);
     }
 
@@ -2444,6 +2578,7 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
 
   function stop() {
     running = false;
+    previousLyricsConfig = null;
     if (currentAbortController) {
       currentAbortController.abort();
       currentAbortController = null;
@@ -2451,10 +2586,6 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
     if (resizeObserver) {
       resizeObserver.disconnect();
       resizeObserver = null;
-    }
-    if (scrollRafId) {
-      window.cancelAnimationFrame(scrollRafId);
-      scrollRafId = 0;
     }
     currentLineElements = [];
     renderedTimes = [];
@@ -2477,6 +2608,9 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
       window.removeEventListener("ytm-track-change", trackEventListener);
       trackEventListener = null;
     }
+    window.removeEventListener("ytm-clock-change", clockChangeListener);
+    lastClockState = null;
+    lastSeekEpoch = null;
     if (pointerEndListener) {
       window.removeEventListener("mouseup", pointerEndListener);
       window.removeEventListener("blur", pointerEndListener);
@@ -2503,7 +2637,9 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
       boundMedia.removeEventListener("emptied", mediaEmptiedListener);
       boundMedia.removeEventListener("play", mediaPlayListener);
       boundMedia.removeEventListener("playing", mediaPlayListener);
-      boundMedia.removeEventListener("seeked", mediaPlayListener);
+      boundMedia.removeEventListener("seeking", mediaSeekListener);
+      boundMedia.removeEventListener("seeked", mediaSeekListener);
+      boundMedia.removeEventListener("timeupdate", mediaTimeListener);
       boundMedia.removeEventListener("pause", mediaPauseListener);
       boundMedia.removeEventListener("ended", mediaPauseListener);
       boundMedia = null;
@@ -2514,11 +2650,18 @@ html[data-lyrics-effect="focus"], :root[data-lyrics-effect="focus"] {
     trackPollInterval = 0;
     const container = document.getElementById(CONTAINER_ID);
     if (container) container.remove();
+    clearLyricsHosts();
+    if (document?.documentElement?.dataset) {
+      document.documentElement.dataset.ytmLyricsTabActive = "false";
+    }
+    document.getElementById(STYLE_ID)?.remove();
   }
 
   function update() {
+    const signature = lyricsConfigSignature();
+    if (signature === previousLyricsConfig) return;
+    previousLyricsConfig = signature;
     setupHeaderObserver();
-    restartUpdateInterval();
     render();
   }
 

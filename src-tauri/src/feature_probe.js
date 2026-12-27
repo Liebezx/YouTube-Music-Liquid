@@ -30,7 +30,7 @@
         }
       }
     }
-    if (item.message?.kind === "translate") {
+    if (item.message?.kind === "translate" || item.message?.kind === "stall_diagnostic") {
       queue.push(item);
     } else {
       // Interactive requests (lyrics lookup, settings changes, actions) preempt background translation chunks
@@ -122,6 +122,13 @@
       const id = ++requestId;
       return new Promise((resolve, reject) => {
         enqueue({ id, message: { id, kind: "get_app_status" }, resolve, reject });
+      });
+    },
+    claimUpdateNotice(version, checkedAt) {
+      const id = ++requestId;
+      const message = {id, kind: "claim_update_notice", value: {version, checked_at: checkedAt}};
+      return new Promise((resolve, reject) => {
+        enqueue({id, message, resolve, reject});
       });
     },
     getSettings() {
@@ -218,6 +225,11 @@
         enqueue({ id, message, resolve, reject });
       });
     },
+    reportStall(value) {
+      const id = ++requestId;
+      const message = { id, kind: "stall_diagnostic", value };
+      return new Promise((resolve, reject) => enqueue({ id, message, resolve, reject }));
+    },
     // frees title channel
     ack(id) {
       const pending = requests.get(id);
@@ -260,9 +272,14 @@
 
     const enabled = Boolean(config[name]);
     if (enabled === feature.active) {
-      try {
-        feature.update?.(config, api);
-      } catch {}
+      // Disabled modules must stay stopped. Several update hooks initialize DSP,
+      // bind media or rebuild an observer; start() applies the latest settings
+      // when a module is enabled, and stop() is its cleanup boundary.
+      if (enabled) {
+        try {
+          feature.update?.(config, api);
+        } catch {}
+      }
       return;
     }
 

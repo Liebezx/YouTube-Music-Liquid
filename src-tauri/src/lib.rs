@@ -5,6 +5,7 @@ mod adblock;
 mod controls;
 mod dialogs;
 mod feature_bridge;
+mod stall_diagnostic;
 mod liquid_update;
 mod lyrics;
 mod notifications;
@@ -360,6 +361,12 @@ pub fn run() {
                                         scrobbler_for_window.update(track.clone());
                                         presence_for_window.update(track);
                                     }
+                                    PresenceMessage::Clock(update) => {
+                                        controls::update_media_clock(window.app_handle(), update);
+                                        if let Some(track) = controls::current_track(window.app_handle()) {
+                                            let _ = window.set_title(&track.window_title());
+                                        }
+                                    }
                                     PresenceMessage::Clear => {
                                         let _ = window.set_title("YouTube Music");
                                         controls::update_now_playing(window.app_handle(), None);
@@ -384,11 +391,16 @@ pub fn run() {
             // the request filter first, including for the initial navigation.
             let _ = window.set_zoom(initial.zoom.clamp(0.5, 2.0));
             let dialog_app=app.handle().clone();
+            #[cfg(windows)]
+            let work_unit_title = app.config().product_name.clone()
+                .unwrap_or_else(|| "YouTube Music".to_string());
+            #[cfg(windows)]
+            let work_unit_udf = app.path().app_local_data_dir().ok();
             let _ = window.with_webview(move |webview| {
                 dialogs::install(dialog_app,&webview);
                 platform::configure_webview_performance(&webview);
                 #[cfg(windows)]
-                work_units::install(&webview);
+                work_units::install(&webview, &work_unit_title, work_unit_udf.as_deref());
                 adblock_for_webview.install(webview);
             });
             let _ = window.with_webview(platform::install_process_recovery);
@@ -463,6 +475,7 @@ fn initialization_script(settings: &settings::Settings) -> String {
     );
     let theme = UI_THEME_SCRIPT.replace("/* LIQUID_CSS */", include_str!("liquid.css"));
     let optional_tools = include_str!("optional_tools.js");
+    let update_notice = include_str!("update_notice_probe.js");
     let self_test = if std::env::var_os("YT_MUSIC_ADBLOCK_SELF_TEST").is_some() {
         AD_BLOCK_SELF_TEST_SCRIPT
     } else {
@@ -500,6 +513,7 @@ if (location.origin === "https://music.youtube.com" && window === window.top) {{
 {REPLACE_DOWNLOAD_MENU_SCRIPT}
 {optional_tools}
 {SETTINGS_PROBE_SCRIPT}
+{update_notice}
 {SHORTCUT_HELP_SCRIPT}
 {self_test}
 {TRACK_PROBE_SCRIPT}
@@ -582,7 +596,7 @@ fn set_background_policy(app: &tauri::AppHandle, playing: bool) {
 
 fn should_accept_presence_message(current_url: Option<&Url>, message: &PresenceMessage) -> bool {
     match message {
-        PresenceMessage::Track(_) => current_url.is_some_and(is_youtube_music_url),
+        PresenceMessage::Track(_) | PresenceMessage::Clock(_) => current_url.is_some_and(is_youtube_music_url),
         PresenceMessage::Clear => current_url.is_some_and(is_allowed_navigation_url),
     }
 }
@@ -676,6 +690,7 @@ mod tests {
             assert!(!script.contains(tool));
         }
         assert!(script.contains(TRACK_PROBE_SCRIPT));
+        assert!(!script.contains("__ytmStallDiagnosticInstalled"));
         assert!(script.contains("__ytmLoadTransfer"));
     }
 

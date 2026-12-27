@@ -64,7 +64,9 @@
   };
   installPlayerJsonFilter();
 
-  const savedMediaState = new WeakMap();
+  // Retain only elements touched during the current ad, so a detached/reused
+  // media element is restored as well. The map is cleared when the ad ends.
+  const savedMediaState = new Map();
   let hasSavedMedia = false;
   let adMuteActive = false;
   const style = document.createElement("style");
@@ -170,8 +172,8 @@
   const setAudioEngineAdMute = (muted) => {
     try {
       const engine = window.__ytmFeatures?.audioEngine;
-      if (typeof engine?.setFaderGain === "function") {
-        engine.setFaderGain(muted ? 0 : 1, 0);
+      if (typeof engine?.setAdMuted === "function") {
+        engine.setAdMuted(muted);
       }
     } catch {}
   };
@@ -184,23 +186,20 @@
       }
       return;
     }
+    // Restore every audio/video element we muted, including ones replaced
+    // while an ad was playing. Release the DSP gate only after media state is
+    // back to normal. Crossfade gain and its automation remain untouched.
+    for (const [media, saved] of savedMediaState) {
+      try { media.muted = saved.muted; } catch {}
+      if (typeof saved.volume === "number") {
+        try { media.volume = saved.volume; } catch {}
+      }
+      try { media.playbackRate = saved.playbackRate; } catch {}
+    }
+    savedMediaState.clear();
+    hasSavedMedia = false;
     adMuteActive = false;
     setAudioEngineAdMute(false);
-    for (const media of document.querySelectorAll("video, audio")) {
-      const saved = savedMediaState.get(media);
-      if (!saved) {
-        continue;
-      }
-      media.muted = saved.muted;
-      if (typeof saved.volume === "number") {
-        try {
-          media.volume = saved.volume;
-        } catch {}
-      }
-      media.playbackRate = saved.playbackRate;
-      savedMediaState.delete(media);
-    }
-    hasSavedMedia = false;
   };
 
   const silenceMediaForAd = (media) => {

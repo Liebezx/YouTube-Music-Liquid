@@ -568,3 +568,86 @@ test("channel nick and song rows toggle I-beam cursor while pressed, keep button
   docHandlers.mousedown({ button: 0, clientX: 10, clientY: 10, target: headerButtonNode });
   assert.equal(rootClasses.has("ytm-selecting-text"), false);
 });
+
+test("disabled feature updates never allocate audio work or restore stopped bindings", () => {
+  const context = createRuntime();
+  const features = context.window.__ytmFeatures;
+  const disabled = { equalizer: false, custom_output_device: false, playback_speed: false, synced_lyrics: false };
+  features.configure(disabled);
+  const stats = Object.fromEntries(Object.keys(disabled).map(name => [
+    name, { start: 0, update: 0, stop: 0 },
+  ]));
+  // In the real modules these hooks initialize AudioContext/setSinkId, bind
+  // playback rate, or restart the lyric observer. Merely registering an
+  // inactive module and updating an unrelated setting must not call them.
+  for (const name of Object.keys(disabled)) {
+    features.register(name, {
+      start() { stats[name].start++; },
+      update() { stats[name].update++; },
+      stop() { stats[name].stop++; },
+    });
+  }
+  features.configure({ ...disabled, notifications: true });
+  for (const name of Object.keys(disabled)) {
+    assert.deepEqual(stats[name], { start: 0, update: 0, stop: 0 });
+  }
+
+  features.configure({ ...disabled, equalizer: true, custom_output_device: true });
+  assert.deepEqual(stats.equalizer, { start: 1, update: 0, stop: 0 });
+  assert.deepEqual(stats.custom_output_device, { start: 1, update: 0, stop: 0 });
+  features.configure({ ...disabled, equalizer: true, custom_output_device: true, equalizer_preset: "rock" });
+  assert.deepEqual(stats.equalizer, { start: 1, update: 1, stop: 0 });
+  assert.deepEqual(stats.custom_output_device, { start: 1, update: 1, stop: 0 });
+  features.configure(disabled);
+  assert.deepEqual(stats.equalizer, { start: 1, update: 1, stop: 1 });
+  assert.deepEqual(stats.custom_output_device, { start: 1, update: 1, stop: 1 });
+
+  features.configure({ ...disabled, notifications: false });
+  assert.deepEqual(stats.equalizer, { start: 1, update: 1, stop: 1 });
+  assert.deepEqual(stats.custom_output_device, { start: 1, update: 1, stop: 1 });
+  assert.deepEqual(stats.playback_speed, { start: 0, update: 0, stop: 0 });
+  assert.deepEqual(stats.synced_lyrics, { start: 0, update: 0, stop: 0 });
+
+  features.configure({ ...disabled, equalizer: true });
+  assert.deepEqual(stats.equalizer, { start: 2, update: 1, stop: 1 });
+  assert.deepEqual(stats.custom_output_device, { start: 1, update: 1, stop: 1 });
+});
+
+test("a disabled feature stays stopped on a rejected setting, then starts on enable", async () => {
+  const context = createRuntime();
+  const features = context.window.__ytmFeatures;
+  const log = [];
+  features.configure({ equalizer: false });
+  features.register("equalizer", {
+    start() { log.push("start"); },
+    update() { log.push("update"); },
+    stop() { log.push("stop"); },
+  });
+  const denied = features.setSetting("equalizer", true);
+  assert.deepEqual(log, ["start"]);
+  const first = JSON.parse(context.document.title.slice("YTMFEATURE:".length));
+  features.receive(first.id, { error: "rejected" });
+  await assert.rejects(denied, /rejected/);
+  assert.deepEqual(log, ["start", "stop"]);
+  features.configure({ equalizer: false, notifications: true });
+  assert.deepEqual(log, ["start", "stop"]);
+
+  const approved = features.setSetting("equalizer", true);
+  context.runImmediateTimers();
+  const second = JSON.parse(context.document.title.slice("YTMFEATURE:".length));
+  features.receive(second.id, { ok: true });
+  await approved;
+  assert.deepEqual(log, ["start", "stop", "start"]);
+});
+
+test("reportStall uses the low priority local bridge and releases the title", async () => {
+  const context = createRuntime();
+  const pending = context.window.__ytmFeatures.reportStall({phase:"begin",position_ms:59000});
+  const request = JSON.parse(context.document.title.slice("YTMFEATURE:".length));
+  assert.equal(request.kind,"stall_diagnostic");
+  assert.deepEqual(request.value,{phase:"begin",position_ms:59000});
+  assert.equal(request.url,undefined);
+  context.window.__ytmFeatures.receive(request.id,{ok:true});
+  await pending;
+  assert.equal(context.document.title,"YouTube Music");
+});

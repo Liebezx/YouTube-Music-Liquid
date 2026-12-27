@@ -123,15 +123,26 @@
     border-color: transparent !important;
     box-shadow: none !important;
   }
+  /* A native suggestion can contain another role=option/paper-item. Give
+     every such surface the same radius, but paint only the outermost row;
+     otherwise the nested rectangular hover/focus layer shows at its corners. */
   ytmusic-search-box #suggestion-list :is(ytmusic-search-suggestion-renderer,ytmusic-responsive-list-item-renderer,
-     ytmusic-search-suggestion,ytmusic-search-suggestions-section > [role=option]) {
+     ytmusic-search-suggestion,[role=option]) {
     border-radius: 15px !important;
     background: transparent !important;
     color: #d8dfe9 !important;
     transition: background-color .12s ease !important;
   }
   ytmusic-search-box #suggestion-list :is(ytmusic-search-suggestion-renderer,ytmusic-responsive-list-item-renderer,
-     ytmusic-search-suggestion,[role=option]):is(:hover,:focus-within,[selected],[aria-selected=true],.iron-selected) {
+     ytmusic-search-suggestion,[role=option]):not(#suggestion-list :is(ytmusic-search-suggestion-renderer,ytmusic-responsive-list-item-renderer,
+     ytmusic-search-suggestion,[role=option]) *) {
+    background-clip: padding-box !important;
+    overflow: clip !important;
+  }
+  ytmusic-search-box #suggestion-list :is(ytmusic-search-suggestion-renderer,ytmusic-responsive-list-item-renderer,
+     ytmusic-search-suggestion,[role=option]):not(#suggestion-list :is(ytmusic-search-suggestion-renderer,ytmusic-responsive-list-item-renderer,
+     ytmusic-search-suggestion,[role=option]) *):is(:hover,:focus-within,[selected],[aria-selected=true],.iron-selected,
+     :has(:is([selected],[aria-selected=true],.iron-selected))) {
     background-color: var(--lg-wash) !important;
   }
   ytmusic-search-box #suggestion-list :is(.suggestion-text,yt-formatted-string.suggestion-text) {
@@ -260,6 +271,33 @@
   }
   #side-panel tp-yt-paper-tabs { border-bottom-color: transparent !important; }
   #side-panel #selectionBar { opacity: 0 !important; }
+
+  /* Give the four player tabs 4px of visual breathing room without shrinking
+     their clickable/focusable boxes or changing the label layout. Only the
+     top-level player tab strip, not tabs inside the queue/content, uses this. */
+  ytmusic-player-page #side-panel #tabsContent > tp-yt-paper-tab:not(#tab-renderer *) {
+    position: relative !important;
+    isolation: isolate;
+    background: transparent !important;
+    box-shadow: none !important;
+  }
+  ytmusic-player-page #side-panel #tabsContent > tp-yt-paper-tab:not(#tab-renderer *)::before {
+    content: "";
+    position: absolute;
+    inset: 2px;
+    border-radius: inherit;
+    pointer-events: none;
+    z-index: -1;
+    background: transparent;
+    transition: background-color 135ms ease;
+  }
+  ytmusic-player-page #side-panel #tabsContent > tp-yt-paper-tab:not(#tab-renderer *):hover::before {
+    background-color: #ffffff0d !important;
+  }
+  ytmusic-player-page #side-panel #tabsContent > tp-yt-paper-tab:not(#tab-renderer *):is(.iron-selected,[aria-selected=true],[selected])::before {
+    background: var(--lg-frost) !important;
+    box-shadow: var(--lg-edge) !important;
+  }
 
   /* Transport. Long-lived surfaces use static gradients, no backdrop sampling. */
   #player-bar-background, ytmusic-player-bar, ytmusic-miniplayer, [slot="player-bar"] {
@@ -436,7 +474,7 @@
     background-color: var(--ytmx-accent-strong) !important;
   }
   :is(.ytm-action-btn,.ytm-spot-btn,.ytm-tab-button,.ytm-pm-primary,.ytm-pm-secondary,
-      .titlebar-btn,#ytm-header-settings-btn,ytmusic-player-bar yt-icon-button):active:not(:disabled) {
+      .titlebar-btn,#ytm-header-settings-btn,ytmusic-player-bar yt-icon-button):active:not(:disabled):not([data-liquid-refresh]) {
     scale: .96;
   }
   :is(#ytm-settings-modal,#liebe-titlebar,.ytm-spot-modal-card,#ytm-playlist-manager-dialog,ytmusic-player-bar,#tabsContent)

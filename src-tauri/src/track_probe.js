@@ -203,39 +203,137 @@
     return Boolean(playerBar && playerBar.className && String(playerBar.className).includes("playing"));
   };
 
+  // Exact shared media position, distinct from user play/pause intent.
+  let clockMedia = null;
+  let clockIdentity = "";
+  let clockSignal = null;
+  let pendingSeek = null;
+  let seekEpoch = Date.now();
+  const nextSeekEpoch = () => Math.max(seekEpoch + 1, Date.now());
+  const mediaIdentity = (media) => {
+    try {
+      const videoId = getPlayerElement()?.getVideoData?.()?.video_id;
+      if (videoId) return "id:" + videoId;
+    } catch {}
+    const metadata = typeof navigator === "object" ? navigator.mediaSession?.metadata : null;
+    if (metadata?.title) return "meta:" + metadata.title + "|" + (metadata.artist || "");
+    return media?.currentSrc ? "src:" + media.currentSrc : "";
+  };
+  let lastSampleMs = null;
+  let lastMotionAt = 0;
+  let trayClockActive = false;
+  let trayClockTimer = 0;
+  let lastClockPayload = "";
+  let lastClockPublishedAt = -Infinity;
+  let lastClockStateKey = "";
+  let publishedClockTrack = null;
+  let lastEmittedState = "";
+  const clockNow = () => typeof performance === "object" ? performance.now() : Date.now();
+  const asMillis = (value) => {
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n * 1000) : null;
+  };
   const readTiming = (media = getMediaElement()) => {
-    const mediaElapsed = media ? numeric(media.currentTime) : null;
-    const mediaDuration = media ? numeric(media.duration) : null;
-
-    if (mediaElapsed !== null && mediaDuration !== null && mediaDuration > 0) {
-      return {
-        elapsed_seconds: mediaElapsed,
-        duration_seconds: mediaDuration,
-      };
+    let position = asMillis(media?.currentTime);
+    let duration = asMillis(media?.duration);
+    const player = position === null || duration === null || duration === 0 ? getPlayerElement() : null;
+    if (position === null) {
+      try { position = asMillis(player?.getCurrentTime?.()); } catch {}
+    }
+    if (duration === null || duration === 0) {
+      try { duration = asMillis(player?.getDuration?.()); } catch {}
+    }
+    if (position === null || duration === null || duration === 0) {
+      const progress = document.querySelector(
+        "ytmusic-player-bar tp-yt-paper-slider, ytmusic-player-bar #progress-bar, [slot='player-bar'] tp-yt-paper-slider, [slot='player-bar'] #progress-bar, ytmusic-miniplayer input[type='range'], ytmusic-miniplayer .ytMusicMiniPlayerProgressBar"
+      );
+      if (position === null) position = asMillis(progress?.value ?? progress?.getAttribute?.("value") ?? progress?.getAttribute?.("aria-valuenow"));
+      if (duration === null || duration === 0) duration = asMillis(progress?.max ?? progress?.getAttribute?.("max") ?? progress?.getAttribute?.("aria-valuemax"));
+    }
+    if (duration !== null && duration <= 0) duration = null;
+    return { position_ms: position, duration_ms: duration };
+  };
+  const readClock = (media = getMediaElement()) => {
+    const now = clockNow();
+    const identity = mediaIdentity(media);
+    const identityChanged = clockIdentity && identity && clockIdentity !== identity;
+    if (clockMedia !== media || identityChanged) {
+      if (clockMedia || clockIdentity) seekEpoch = nextSeekEpoch();
+      clockMedia = media;
+      clockSignal = null;
+      pendingSeek = null;
+      lastSampleMs = null;
+      lastMotionAt = now;
+    }
+    if (identity) clockIdentity = identity;
+    const timing = readTiming(media);
+    const actual = timing.position_ms;
+    if (actual !== null) {
+      if (lastSampleMs === null || Math.abs(actual - lastSampleMs) >= 20) {
+        lastMotionAt = now;
+        if (!media?.seeking && !media?.paused && (!Number.isFinite(Number(media?.readyState)) || Number(media?.readyState) >= 3) && clockSignal === "buffering") {
+          clockSignal = null;
+        }
+      }
+      lastSampleMs = actual;
     }
 
-    const progress = document.querySelector(
-      "ytmusic-player-bar tp-yt-paper-slider, ytmusic-player-bar #progress-bar, [slot='player-bar'] tp-yt-paper-slider, [slot='player-bar'] #progress-bar, ytmusic-miniplayer input[type='range'], ytmusic-miniplayer .ytMusicMiniPlayerProgressBar"
-    );
-    const elapsed = numeric(
-      progress &&
-        (progress.value ||
-          progress.getAttribute("value") ||
-          progress.getAttribute("aria-valuenow") ||
-          progress.getAttribute("aria-valuetext"))
-    );
-    const duration = numeric(
-      progress &&
-        (progress.max ||
-          progress.getAttribute("max") ||
-          progress.getAttribute("aria-valuemax"))
-    );
-
-    return {
-      elapsed_seconds: elapsed,
-      duration_seconds: duration,
-    };
+    // A pending seek advances no fictitious media time. Both lyric views use
+    // its requested position until actual media confirms the jump.
+    if (pendingSeek) {
+      const delta = actual === null ? Infinity : Math.abs(actual - pendingSeek.position);
+      const superseded = actual === null || pendingSeek.superseded === null ? Infinity : Math.abs(actual - pendingSeek.superseded);
+      // An old seeked event close to two overlapping targets may not acknowledge
+      // the newest target unless it is within 100ms or clearly closer to it.
+      const near = delta <= 650 && (superseded > 650 || delta <= 100 || delta + 80 < superseded);
+      const moved = actual !== null && pendingSeek.initial !== null &&
+        Math.abs(actual - pendingSeek.initial) >= Math.min(50, Math.abs(pendingSeek.position - pendingSeek.initial) * 0.8);
+      const postRequestSample = now - pendingSeek.started >= 100 &&
+        (moved || (pendingSeek.initial !== null && Math.abs(pendingSeek.position - pendingSeek.initial) < 80));
+      const arrived = pendingSeek.applied && near && !media?.seeking &&
+        (pendingSeek.confirmed || postRequestSample);
+      if (arrived) {
+        pendingSeek = null;
+        // Arriving at a seek target is not evidence of playback resuming.
+        // Wait for a real playing event or subsequent media progression.
+        clockSignal = media?.paused === true || media?.ended === true ? null : "buffering";
+        lastMotionAt = now;
+      } else if (now - pendingSeek.started > 25000) {
+        // Reconcile to actual media, but don't fabricate a new motion timestamp.
+        pendingSeek = null;
+        clockSignal = media?.paused === true || media?.ended === true ? null : "buffering";
+      } else {
+        return {
+          position_ms: pendingSeek.position, duration_ms: timing.duration_ms,
+          state: media?.paused === true ? "paused" : "seeking", seek_epoch: seekEpoch, pending_seek: true,
+        };
+      }
+    }
+    let state = "unknown";
+    if (media?.ended === true) state = "ended";
+    else if (media?.seeking === true || clockSignal === "seeking") state = "seeking";
+    else if (media?.paused === true) state = "paused";
+    else if (media && media.paused === false) {
+      const ready = Number(media.readyState);
+      const insufficient = Number.isFinite(ready) && ready < 3;
+      const stalled = actual !== null && now - lastMotionAt > 900;
+      state = insufficient || clockSignal === "buffering" || stalled ? "buffering" :
+        actual === null ? "unknown" : "playing";
+    }
+    return { ...timing, state, seek_epoch: seekEpoch, pending_seek: false };
   };
+  window.__ytmPlaybackClock = () => readClock();
+  const emitClockChange = (force = false, sampledClock = null) => {
+    const clock = sampledClock ?? readClock();
+    const key = clock.state + ":" + clock.seek_epoch + ":" + clock.pending_seek;
+    if (force || key !== lastEmittedState) {
+      lastEmittedState = key;
+      window.dispatchEvent(new CustomEvent("ytm-clock-change", { detail: clock }));
+    }
+    return clock;
+  };
+
 
   const splitByline = (value) => {
     const parts = clean(value)
@@ -319,7 +417,7 @@
       : "";
     const bylineParts = needByline ? splitByline(byline) : { artist: "", album: "" };
     const media = getMediaElement();
-    const timing = readTiming(media);
+    const clock = readClock(media);
 
     return {
       title,
@@ -328,8 +426,9 @@
       playing: readPlaying(media),
       url: readTrackUrl() || null,
       cover_url: readCoverUrl(mediaSessionTrack) || null,
-      elapsed_seconds: timing.elapsed_seconds,
-      duration_seconds: timing.duration_seconds,
+      elapsed_seconds: clock.position_ms === null ? null : Math.floor(clock.position_ms / 1000),
+      duration_seconds: clock.duration_ms === null ? null : Math.ceil(clock.duration_ms / 1000),
+      clock,
     };
   };
 
@@ -356,6 +455,8 @@
       window.setTimeout(publishClear, 30);
       return;
     }
+    publishedClockTrack = null;
+    lastClockPayload = "";
     if (lastPayload === CLEAR_PAYLOAD) {
       return;
     }
@@ -369,9 +470,9 @@
     document.title = CLEAR_PAYLOAD;
   };
 
-  const publish = () => {
+  const publish = (force = false) => {
     if (isCustomTitle()) {
-      window.setTimeout(publish, 30);
+      window.setTimeout(() => publish(force), 30);
       return;
     }
     if (!isMusicHost() || !document.body) {
@@ -390,7 +491,7 @@
     const now = Date.now();
 
     if (
-      key === lastPresenceKey &&
+      !force && key === lastPresenceKey &&
       payload !== lastPayload &&
       now - lastProgressPublish < PROGRESS_REFRESH_MS
     ) {
@@ -402,17 +503,102 @@
       window.dispatchEvent(new CustomEvent("ytm-track-change", { detail: track }));
     }
 
-    if (payload !== lastPayload) {
+    if (force || payload !== lastPayload) {
       lastPayload = payload;
       lastPresenceKey = key;
       lastProgressPublish = now;
+      publishedClockTrack = { title: track.title, artist: track.artist, url: track.url,
+        playing: track.playing, media: clockMedia, identity: clockIdentity };
       document.title = payload;
     }
   };
 
-  const schedulePublish = (delayMs = 35) => {
+  let scheduledForce = false;
+  const schedulePublish = (delayMs = 35, force = false) => {
+    scheduledForce = scheduledForce || force;
     window.clearTimeout(publishTimer);
-    publishTimer = window.setTimeout(publish, delayMs);
+    publishTimer = window.setTimeout(() => {
+      const immediate = scheduledForce;
+      scheduledForce = false;
+      publish(immediate);
+    }, delayMs);
+  };
+
+  // Lightweight track-clock channel only while the native tray is visible.
+  // Keep metadata/Discord/scrobbling progress throttled as before.
+  const publishTrayClock = (sampledClock = null) => {
+    if (!trayClockActive || isCustomTitle()) return;
+    const media = getMediaElement();
+    const clock = sampledClock ?? readClock(media);
+    const playing = readPlaying(media);
+    const track = publishedClockTrack;
+    // Avoid full DOM/media-session metadata read/sort on every progress tick.
+    // Identity/media/intent changes immediately fall back to the full publisher.
+    if (!track || track.media !== media || track.identity !== clockIdentity || track.playing !== playing) {
+      publish(true);
+      return;
+    }
+    const stateKey = clock.state + ":" + clock.seek_epoch + ":" + clock.pending_seek;
+    const now = clockNow();
+    // Coalesce timeupdate and interval ticks, but never delay a state/seek change.
+    if (stateKey === lastClockStateKey && now - lastClockPublishedAt < 300) return;
+    if (isAdShowing()) {
+      publishClear();
+      return;
+    }
+    emitClockChange(false, clock);
+    const payload = PREFIX + JSON.stringify({ type: "clock", update: {
+      title: track.title, artist: track.artist, url: track.url, playing, clock,
+    } });
+    if (payload !== lastClockPayload) {
+      lastClockPayload = payload;
+      lastClockStateKey = stateKey;
+      lastClockPublishedAt = now;
+      document.title = payload;
+    }
+  };
+  window.__ytmTrayClockActive = (enabled) => {
+    trayClockActive = Boolean(enabled);
+    if (trayClockTimer) window.clearInterval(trayClockTimer);
+    trayClockTimer = 0;
+    lastClockPayload = "";
+    lastClockStateKey = "";
+    lastClockPublishedAt = -Infinity;
+    if (trayClockActive) {
+      publish(true);
+      trayClockTimer = window.setInterval(publishTrayClock, 350);
+    }
+  };
+  window.__ytmRequestSeek = (targetMs, epoch) => {
+    const clock = readClock();
+    let target = Math.round(Number(targetMs));
+    if (!Number.isFinite(target) || target < 0) return false;
+    if (clock.duration_ms !== null) target = Math.min(target, clock.duration_ms);
+    seekEpoch = Number.isInteger(epoch) && epoch >= 0 ? Math.max(nextSeekEpoch(), epoch) : nextSeekEpoch();
+    const superseded = pendingSeek?.position ?? null;
+    pendingSeek = { position: target, started: clockNow(), initial: readTiming(getMediaElement()).position_ms,
+      superseded, applied: false, confirmed: false };
+    clockSignal = "seeking";
+    emitClockChange(true);
+    const player = getPlayerElement();
+    const media = getMediaElement();
+    let applied = false;
+    if (typeof player?.seekTo === "function") {
+      try { player.seekTo(target / 1000, true); applied = true; } catch {}
+    }
+    if (!applied && media) {
+      try { media.currentTime = target / 1000; applied = true; } catch {}
+    }
+    if (pendingSeek) pendingSeek.applied = applied;
+    if (!applied) {
+      pendingSeek = null;
+      clockSignal = null;
+      emitClockChange(true);
+    }
+    // Never synthesize seeked: wait for the actual media clock.
+    schedulePublish(10, true);
+    if (trayClockActive) window.setTimeout(publishTrayClock, 80);
+    return applied;
   };
 
   let observedTarget = null;
@@ -487,16 +673,55 @@
       cachedMedia = null;
       cachedPlayer = null;
       cachedPlayerBar = null;
+      pendingSeek = null;
+      clockSignal = null;
+      lastSampleMs = null;
+      publishedClockTrack = null;
       attachObserverTarget(observer);
       publish();
     }, true);
-    document.addEventListener("play", () => schedulePublish(10), true);
-    document.addEventListener("pause", () => schedulePublish(10), true);
-    document.addEventListener("loadedmetadata", () => schedulePublish(10), true);
-    document.addEventListener("seeked", () => {
-      lastProgressPublish = 0;
-      lastPayload = "";
-      schedulePublish(10);
+    const trackMedia = (event) => !event?.target || event.target === getMediaElement();
+    const stateEvent = (signal) => (event) => {
+      if (!trackMedia(event)) return;
+      clockSignal = signal;
+      if (signal === null) lastMotionAt = clockNow();
+      emitClockChange(true);
+      schedulePublish(10, true);
+    };
+    document.addEventListener("play", stateEvent(null), true);
+    document.addEventListener("playing", stateEvent(null), true);
+    document.addEventListener("pause", stateEvent(null), true);
+    document.addEventListener("ended", stateEvent(null), true);
+    document.addEventListener("loadedmetadata", stateEvent(null), true);
+    document.addEventListener("durationchange", stateEvent(null), true);
+    document.addEventListener("waiting", stateEvent("buffering"), true);
+    document.addEventListener("stalled", stateEvent("buffering"), true);
+    document.addEventListener("seeking", (event) => {
+      if (!trackMedia(event)) return;
+      if (!pendingSeek && clockSignal !== "seeking") seekEpoch = nextSeekEpoch();
+      stateEvent("seeking")(event);
+    }, true);
+    document.addEventListener("seeked", (event) => {
+      if (!trackMedia(event)) return;
+      if (pendingSeek) pendingSeek.confirmed = true;
+      const media = getMediaElement();
+      // A jump to a new position is not normal progress. Keep the clock frozen
+      // until actual time changes again, or Chromium emits "playing".
+      lastSampleMs = readTiming(media).position_ms;
+      lastMotionAt = clockNow();
+      clockSignal = media?.paused === true || media?.ended === true ? null : "buffering";
+      emitClockChange(true);
+      schedulePublish(10, true);
+    }, true);
+    document.addEventListener("canplay", (event) => {
+      if (!trackMedia(event)) return;
+      const clock = emitClockChange();
+      if (trayClockActive) publishTrayClock(clock);
+    }, true);
+    document.addEventListener("timeupdate", (event) => {
+      if (!trackMedia(event)) return;
+      const clock = emitClockChange();
+      if (trayClockActive) publishTrayClock(clock);
     }, true);
 
     window.setInterval(() => {
@@ -521,7 +746,7 @@
   window.__ytmSyncTrackNow = () => {
     lastProgressPublish = 0;
     lastPayload = "";
-    publish();
+    publish(true);
   };
 
   installObserver();
