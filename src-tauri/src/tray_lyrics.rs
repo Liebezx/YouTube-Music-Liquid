@@ -62,22 +62,58 @@ fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(Default::default)
 }
 
+fn sheet_from_result(result: lyrics::LyricsResult) -> Sheet {
+    let mut sheet = Sheet::default();
+    let raw = result.lines.unwrap_or_default();
+    sheet.timed = raw.iter().any(|line| line.time_in_ms > 0);
+    sheet.lines = if sheet.timed {
+        timed_timeline(raw)
+    } else {
+        raw.into_iter().filter(|l| !l.text.trim().is_empty())
+            .map(|l| (l.time_in_ms, l.text)).collect()
+    };
+    if sheet.lines.is_empty() {
+        sheet.lines = result
+            .lyrics
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| (0, s.to_owned()))
+            .collect();
+    }
+    sheet
+}
+
 // No background polling. Ignore stale responses after a quick skip.
 pub fn snapshot(
     app: &tauri::AppHandle,
     track: Option<&TrackMetadata>,
     translate: bool,
 ) -> Option<Arc<Sheet>> {
-    let t = track.filter(|t| !t.title.is_empty())?;
-    let artist = t.artist.clone().unwrap_or_default();
-    let key = format!(
-        "{}\0{}\0{}\0{}",
-        artist,
-        t.title,
-        t.duration_seconds.unwrap_or_default(),
-        t.url.as_deref().unwrap_or_default()
-    );
+    let Some(t) = track.filter(|t| !t.title.is_empty()) else {
+        if let Ok(mut c) = cache().lock() {
+            if !c.key.is_empty() {
+                c.generation += 1;
+                c.key.clear();
+                c.sheet = Arc::new(Sheet::default());
+                c.retry = None;
+            }
+        }
+        return None;
+    };
+    let q = lyrics::TrackQuery::from_track(t);
+    let key = lyrics::cache_key(&q);
     let mut c = cache().lock().ok()?;
+    if c.key == key && !c.sheet.loading && c.sheet.lines.is_empty() {
+        if let Some(result) = lyrics::cached_result(&q) {
+            let sheet = sheet_from_result(result);
+            if !sheet.lines.is_empty() {
+                c.retry = None;
+                c.sheet = Arc::new(sheet);
+            }
+        }
+    }
     if c.key != key || c.retry.is_some_and(|time| Instant::now() >= time) {
         c.generation += 1;
         c.key = key;
@@ -86,13 +122,6 @@ pub fn snapshot(
             loading: true,
             ..Default::default()
         });
-        let q = lyrics::TrackQuery {
-            title: t.title.clone(),
-            artist,
-            album: t.album.clone(),
-            duration: t.duration_seconds.unwrap_or_default() as f64,
-            browse_id: None,
-        };
         let generation = c.generation;
         let app = app.clone();
         std::thread::spawn(move || {
@@ -100,27 +129,7 @@ pub fn snapshot(
             if !cache().lock().is_ok_and(|c| c.generation == generation) {
                 return;
             }
-            let mut sheet = Sheet::default();
-            if let Ok(Some(result)) = lyrics::lookup(&q) {
-                let raw = result.lines.unwrap_or_default();
-                sheet.timed = raw.iter().any(|line| line.time_in_ms > 0);
-                sheet.lines = if sheet.timed {
-                    timed_timeline(raw)
-                } else {
-                    raw.into_iter().filter(|l| !l.text.trim().is_empty())
-                        .map(|l| (l.time_in_ms, l.text)).collect()
-                };
-                if sheet.lines.is_empty() {
-                    sheet.lines = result
-                        .lyrics
-                        .unwrap_or_default()
-                        .lines()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| (0, s.to_owned()))
-                        .collect();
-                }
-            }
+            let sheet = lyrics::lookup(&q).ok().flatten().map(sheet_from_result).unwrap_or_default();
             if let Ok(mut c) = cache().lock() {
                 if c.generation != generation {
                     return;
@@ -184,6 +193,27 @@ mod tests {
         assert!(instrumental_text("♪"));
         assert!(instrumental_text("•••"));
         assert!(!instrumental_text("A"));
+    }
+
+    #[test]
+    fn shared_result_converts_without_inventing_text() {
+        let base = lyrics::LyricsResult { title: "Synthetic fixture".into(),
+            artists: vec!["Synthetic Artist".into()], lines: None,
+            lyrics: Some("Invented first line\n\nInvented second line".into()) };
+        let sheet = sheet_from_result(base.clone());
+        assert!(!sheet.timed);
+        assert_eq!(sheet.lines, vec![(0,"Invented first line".into()),(0,"Invented second line".into())]);
+        let timed = lyrics::LyricsResult {
+            lines: Some(vec![
+                lyrics::LyricLine {time:"00:01".into(),time_in_ms:1000,duration:1000,text:"Invented timed line".into(),words:vec![]},
+                lyrics::LyricLine {time:"00:03".into(),time_in_ms:3000,duration:1000,text:"Second invented timed line".into(),words:vec![]}
+            ]), lyrics: None, ..base.clone()
+        };
+        let sheet = sheet_from_result(timed);
+        assert!(sheet.timed);
+        assert_eq!(sheet.lines[1].1, "Second invented timed line");
+        let empty = sheet_from_result(lyrics::LyricsResult {lyrics:None,..base});
+        assert!(empty.lines.is_empty() && !empty.loading);
     }
 
     #[test]

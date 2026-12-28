@@ -41,7 +41,7 @@
   let pointerEndListener = null;
   let lyricsScrollbarNodes = [];
 
-  const state = () => CACHE.get(activeTrack?.videoId)?.providers || null;
+  const state = () => CACHE.get(lyricCacheKey(activeTrack))?.providers || null;
   const config = () => runtime.config || {};
   const clean = (value) => String(value || "").replace(/\s+/g, " ").trim();
 
@@ -654,7 +654,17 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
   margin-bottom: 2px;
 }
 
-.kaomoji-container {
+/* Center only the loading/unavailable message. The scrolling spacers and
+   layout of real lyric rows are untouched. */
+#${CONTAINER_ID} .synced-lyrics-vlist.is-status {
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden !important;
+}
+#${CONTAINER_ID} .synced-lyrics-vlist.is-status::before,
+#${CONTAINER_ID} .synced-lyrics-vlist.is-status::after { display: none; }
+#${CONTAINER_ID} .ytm-lyrics-status {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -664,7 +674,7 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
   box-sizing: border-box;
   color: rgba(255, 255, 255, 0.7);
   font-family: var(--lyrics-font-family);
-  font-size: max(22px, calc(18px / var(--ytm-zoom, 1)));
+  font-size: max(16px, calc(15px / var(--ytm-zoom, 1)));
   user-select: text;
   text-align: center;
 }
@@ -918,25 +928,6 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
     );
   }
 
-  const suffixesToRemove = [
-    // artist names
-    /\s*(- topic)$/i,
-    /\s*vevo$/i,
-    // video titles
-    /\s*[(|[](official|audio|video|lyrics?|visualizer|remaster(ed)?|demo|live|extended|draft|special edition|deluxe|explicit|clean|4k|hd|hq|performance|clip|full album|slowed|reverb|sped up|sped-up|slowed\s*\+\s*reverb|color coded|eng sub|rom|han|eng|lyrics video).*?[)|\]]/gi,
-    /\s*[(|[](20\d\d|19\d\d)\s*(remaster|version|edition|mix|anniversary)?[)|\]]/gi,
-    /\s*[(|[](hd|hq|4k|upgrade|live|acoustic|instrumental)[)|\]]$/gi,
-  ];
-
-  function cleanupName(name) {
-    if (!name) return "";
-    let str = String(name);
-    for (const suffix of suffixesToRemove) {
-      str = str.replace(suffix, "");
-    }
-    return str.trim();
-  }
-
   const KANA_MAP = {
     "あ": "a", "い": "i", "う": "u", "え": "e", "お": "o",
     "か": "ka", "き": "ki", "く": "ku", "け": "ke", "こ": "ko",
@@ -1093,110 +1084,73 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
     return found;
   }
 
+  const validVideoId = value => typeof value === "string" && /^[A-Za-z0-9_-]{11}$/.test(value);
+  const videoIdFromUrl = value => {
+    try {
+      const url = new URL(value, location.origin || location.href);
+      const id = url.searchParams.get("v");
+      return url.origin === "https://music.youtube.com" && url.pathname === "/watch" && validVideoId(id) ? id : "";
+    } catch { return ""; }
+  };
+  function currentVideoId() {
+    try {
+      if (typeof window.__ytmCurrentVideoId === "function") {
+        const id = window.__ytmCurrentVideoId();
+        if (validVideoId(id)) return id;
+      }
+      const player = getPlayer();
+      const id = player?.getVideoData?.()?.video_id;
+      if (validVideoId(id)) return id;
+      const responseId = player?.getPlayerResponse?.()?.videoDetails?.videoId;
+      if (validVideoId(responseId)) return responseId;
+    } catch {}
+    return "";
+  }
+  const canonicalDuration = value => Number.isFinite(Number(value)) && Number(value) > 0 ? Math.ceil(Number(value)) : 0;
+  const lyricCacheKey = info => info ? JSON.stringify([
+    validVideoId(info.videoId) ? info.videoId : "",
+    clean(info.title).toLowerCase(), clean(info.artist).toLowerCase(), clean(info.album).toLowerCase(),
+    canonicalDuration(info.songDuration),
+  ]) : "";
+  function infoFromMetadata(track, liveId) {
+    if (!track?.title) return null;
+    const id = validVideoId(track.video_id) ? track.video_id : videoIdFromUrl(track.url);
+    if (liveId && id && liveId !== id) return null;
+    return {
+      videoId: liveId || id,
+      title: clean(track.title),
+      artist: clean(track.artist),
+      album: clean(track.album),
+      songDuration: canonicalDuration(track.duration_seconds),
+    };
+  }
   function trackInfo(override) {
-    if (override && override.title) {
-      const title = clean(cleanupName(override.title));
-      const artist = clean(cleanupName(override.artist || ""));
-      const album = clean(override.album || "");
-      const duration = Number(override.duration_seconds || 0);
-      let videoId = "";
-      if (override.url) {
-        try {
-          videoId = new URL(override.url, location.origin).searchParams.get("v") || "";
-        } catch {}
-      }
-      if (!videoId) {
-        const watchHref = document.querySelector("ytmusic-player-bar .title a, ytmusic-player-bar a[href*='watch?v='], ytmusic-player-bar a[href*='v='], [slot='player-bar'] .title a, [slot='player-bar'] a[href*='watch?v='], [slot='player-bar'] a[href*='v=']")?.getAttribute("href");
-        if (watchHref) {
-          try {
-            videoId = new URL(watchHref, location.origin).searchParams.get("v") || "";
-          } catch {}
-        }
-      }
-      if (!videoId) {
-        videoId = title ? `${artist}-${title}` : "";
-      }
-      return {
-        videoId,
-        title,
-        alternativeTitle: "",
-        artist,
-        album,
-        songDuration: duration,
-        tags: [],
-      };
+    // Shared metadata preserves raw song/version names and matches the tray.
+    const liveId = currentVideoId();
+    if (typeof window.__ytmLyricsTrack === "function") {
+      try { return infoFromMetadata(window.__ytmLyricsTrack(), liveId); } catch { return null; }
     }
+    if (override?.title) return infoFromMetadata(override, liveId);
 
+    // This feature can register before track_probe has been injected.
     const player = getPlayer();
     const media = runtime.media();
-
-    let title = clean(
-      cleanupName(
-        navigator.mediaSession?.metadata?.title ||
-        document.querySelector("ytmusic-player-bar .title, [slot='player-bar'] .title")?.textContent ||
-        document.querySelector("ytmusic-player-bar yt-formatted-string.title, [slot='player-bar'] yt-formatted-string.title")?.textContent ||
-        player?.getVideoData?.()?.title
-      )
-    );
-    let artist = clean(
-      cleanupName(
-        navigator.mediaSession?.metadata?.artist ||
-        document.querySelector("ytmusic-player-bar .byline a, [slot='player-bar'] .byline a")?.textContent ||
-        document.querySelector("ytmusic-player-bar .byline, [slot='player-bar'] .byline")?.textContent?.split(/[•·]/)[0] ||
-        player?.getVideoData?.()?.author
-      )
-    );
-    let album = clean(
-      navigator.mediaSession?.metadata?.album ||
+    const title = clean(navigator.mediaSession?.metadata?.title ||
+      document.querySelector("ytmusic-player-bar .title, [slot='player-bar'] .title")?.textContent ||
+      document.querySelector("ytmusic-player-bar yt-formatted-string.title, [slot='player-bar'] yt-formatted-string.title")?.textContent ||
+      player?.getVideoData?.()?.title);
+    if (!title || title === "YouTube Music") return null;
+    const artist = clean(navigator.mediaSession?.metadata?.artist ||
+      document.querySelector("ytmusic-player-bar .byline a, [slot='player-bar'] .byline a")?.textContent ||
+      document.querySelector("ytmusic-player-bar .byline, [slot='player-bar'] .byline")?.textContent?.split(/[•·]/)[0] ||
+      player?.getVideoData?.()?.author);
+    const album = clean(navigator.mediaSession?.metadata?.album ||
       document.querySelector("ytmusic-player-bar .byline, [slot='player-bar'] .byline")?.textContent?.split(/[•·]/)[1] ||
-      player?.getPlayerResponse?.()?.videoDetails?.album ||
-      ""
-    );
-    const duration = Number(
-      media?.duration ||
-      player?.getVideoData?.()?.length_seconds ||
-      player?.getPlayerResponse?.()?.videoDetails?.lengthSeconds ||
-      0
-    );
-
-    let videoId = "";
-    const watchHref = document.querySelector("ytmusic-player-bar .title a, ytmusic-player-bar a[href*='watch?v='], ytmusic-player-bar a[href*='v='], [slot='player-bar'] .title a, [slot='player-bar'] a[href*='watch?v='], [slot='player-bar'] a[href*='v=']")?.getAttribute("href");
-    if (watchHref) {
-      try {
-        videoId = new URL(watchHref, location.origin).searchParams.get("v") || "";
-      } catch {}
-    }
-    if (!videoId) {
-      try {
-        videoId = new URL(location.href).searchParams.get("v") || "";
-      } catch {}
-    }
-    if (!videoId) {
-      videoId = player?.getVideoData?.()?.video_id || "";
-    }
-    if (!videoId) {
-      videoId = title ? `${artist}-${title}` : "";
-    }
-
-    const playerResponse = player?.getPlayerResponse?.();
-    const alternativeTitle = clean(
-      playerResponse?.microformat?.microformatDataRenderer?.linkAlternates?.find?.((l) => l.title)?.title || ""
-    );
-    const tags = Array.isArray(playerResponse?.microformat?.microformatDataRenderer?.tags)
-      ? playerResponse.microformat.microformatDataRenderer.tags
-      : [];
-
-    if (!title && !videoId) return null;
-
-    return {
-      videoId,
-      title,
-      alternativeTitle,
-      artist,
-      album,
-      songDuration: duration,
-      tags,
-    };
+      player?.getPlayerResponse?.()?.videoDetails?.album || "");
+    const duration = canonicalDuration(media?.duration ||
+      player?.getVideoData?.()?.length_seconds || player?.getPlayerResponse?.()?.videoDetails?.lengthSeconds);
+    const watchHref = document.querySelector("ytmusic-player-bar .title a[href*='v='], [slot='player-bar'] .title a[href*='v='], ytmusic-miniplayer .title a[href*='v=']")?.getAttribute?.("href");
+    return { videoId: liveId || videoIdFromUrl(watchHref), title, artist, album, songDuration: duration };
   }
 
   function blankProviderState() {
@@ -1212,7 +1166,7 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
     while (CACHE.size > CACHE_LIMIT) {
       let staleKey = null;
       for (const key of CACHE.keys()) {
-        if (key !== activeTrack?.videoId) {
+        if (key !== lyricCacheKey(activeTrack)) {
           staleKey = key;
           break;
         }
@@ -1243,15 +1197,8 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
   }
 
   function ensureTrack(info, epoch = currentTrackEpoch, signal = null) {
-    let entry = CACHE.get(info.videoId);
-    const prevDuration = Number(entry?.songDuration || 0);
-    const nextDuration = Number(info.songDuration || 0);
-    const shouldRefreshForDuration = Boolean(
-      entry &&
-      prevDuration <= 0 &&
-      nextDuration > 0 &&
-      !entry.providers?.Unified?.data?.lines?.length
-    );
+    let entry = CACHE.get(lyricCacheKey(info));
+    const nextDuration = canonicalDuration(info.songDuration);
 
     if (!entry) {
       const initialProvider = PROVIDERS[0];
@@ -1261,19 +1208,12 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
         providers: blankProviderState(),
         selectedProvider: initialProvider,
       };
-      touchCache(info.videoId, entry);
+      touchCache(lyricCacheKey(info), entry);
       pruneCache();
       currentProvider = initialProvider;
       for (const name of PROVIDERS) fetchProvider(name, info, entry, epoch, signal);
     } else {
-      touchCache(info.videoId, entry);
-      if (shouldRefreshForDuration) {
-        entry.songDuration = nextDuration;
-        if (entry.providers.Unified) {
-          entry.providers.Unified.state = "idle";
-          entry.providers.Unified.data = null;
-        }
-      }
+      touchCache(lyricCacheKey(info), entry);
       if (entry.selectedProvider && PROVIDERS.includes(entry.selectedProvider)) {
         currentProvider = entry.selectedProvider;
       } else {
@@ -1282,7 +1222,11 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
       // recover idle or aborted fetch
       for (const name of PROVIDERS) {
         const p = entry.providers[name];
-        if (!p || p.state === "idle" || (p.state === "fetching" && p.epoch !== epoch)) {
+        // A recent shared miss is quiet. A later existing tab/visibility/track
+        // sync may pick up an improved native result, without any new polling.
+        const expiredMiss = p?.state === "done" && !p.data &&
+          Number.isFinite(p.completedAt) && Date.now() - p.completedAt >= 30000;
+        if (!p || p.state === "idle" || expiredMiss || (p.state === "fetching" && p.epoch !== epoch)) {
           fetchProvider(name, info, entry, epoch, signal);
         }
       }
@@ -1305,16 +1249,17 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
     provider.state = "fetching";
     provider.data = null;
     provider.error = null;
-    if (epoch === currentTrackEpoch && CACHE.get(info.videoId) === entry) {
+    if (epoch === currentTrackEpoch && CACHE.get(lyricCacheKey(info)) === entry) {
       render();
     }
+    let timeout = 0;
     try {
       const data = await Promise.race([
         providerSearch(name, info, epoch, signal),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("Lyrics lookup timed out.")), 12000)),
+        new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error("Lyrics lookup timed out.")), 12000); }),
       ]);
       if (provider.requestId !== requestId) return;
-      if (signal?.aborted || epoch !== currentTrackEpoch) {
+      if (!stillCurrent(info, epoch, signal)) {
         // abort cleanup
         provider.state = "idle";
         provider.data = null;
@@ -1322,6 +1267,7 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
       }
       provider.state = "done";
       provider.data = data;
+      provider.completedAt = Date.now();
     } catch (error) {
       if (provider.requestId !== requestId) return;
       if (error?.name === "AbortError" || signal?.aborted || epoch !== currentTrackEpoch) {
@@ -1332,9 +1278,9 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
       }
       provider.state = "error";
       provider.error = error instanceof Error ? error : new Error(String(error));
-    }
+    } finally { if (timeout) clearTimeout(timeout); }
     entry.status = PROVIDERS.every((providerName) => entry.providers[providerName].state !== "fetching") ? "done" : "loading";
-    if (activeTrack?.videoId === info.videoId && CACHE.get(info.videoId) === entry) {
+    if (lyricCacheKey(activeTrack) === lyricCacheKey(info) && CACHE.get(lyricCacheKey(info)) === entry) {
       if (!entry.selectedProvider || !usable(entry.selectedProvider)) {
         autoPickProvider();
       }
@@ -1361,7 +1307,7 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
     const starred = readStarred(activeTrack.videoId);
     if (starred && usable(starred)) {
       currentProvider = starred;
-      const entry = CACHE.get(activeTrack.videoId);
+      const entry = CACHE.get(lyricCacheKey(activeTrack));
       if (entry) entry.selectedProvider = currentProvider;
       saveRemembered(activeTrack.videoId, currentProvider);
       return;
@@ -1369,14 +1315,14 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
     const remembered = readRemembered(activeTrack.videoId);
     if (remembered && usable(remembered)) {
       currentProvider = remembered;
-      const entry = CACHE.get(activeTrack.videoId);
+      const entry = CACHE.get(lyricCacheKey(activeTrack));
       if (entry) entry.selectedProvider = currentProvider;
       return;
     }
     const available = PROVIDERS.filter(usable).sort((a, b) => providerBias(b) - providerBias(a));
     if (available.length && (providerBias(available[0]) > providerBias(currentProvider) || !usable(currentProvider))) {
       currentProvider = available[0];
-      const entry = CACHE.get(activeTrack.videoId);
+      const entry = CACHE.get(lyricCacheKey(activeTrack));
       if (entry) entry.selectedProvider = currentProvider;
       saveRemembered(activeTrack.videoId, currentProvider);
     }
@@ -1393,14 +1339,14 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
   }
 
   function toggleStar() {
-    if (!activeTrack) return;
+    if (!activeTrack?.videoId) return;
     const key = STAR_KEY + activeTrack.videoId;
     if (readStarred(activeTrack.videoId) === currentProvider) {
       localStorage.removeItem(key);
     } else {
       localStorage.setItem(key, JSON.stringify({ provider: currentProvider }));
     }
-    const entry = CACHE.get(activeTrack.videoId);
+    const entry = CACHE.get(lyricCacheKey(activeTrack));
     if (entry) entry.selectedProvider = currentProvider;
     saveRemembered(activeTrack.videoId, currentProvider);
     render();
@@ -1410,7 +1356,7 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
     currentProvider = PROVIDERS[(index + PROVIDERS.length) % PROVIDERS.length];
     if (manual) manuallySwitched = true;
     if (activeTrack) {
-      const entry = CACHE.get(activeTrack.videoId);
+      const entry = CACHE.get(lyricCacheKey(activeTrack));
       if (entry) entry.selectedProvider = currentProvider;
       saveRemembered(activeTrack.videoId, currentProvider);
     }
@@ -1425,73 +1371,74 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
     }
   }
 
-  async function resolveYtmBrowseId(info, epoch, signal) {
-    try {
-      // Check already-loaded watch tabs in DOM first (0ms), fallback to short 150ms /next peek so external race never stalls
-      const pageData = document.querySelector("ytmusic-player-page")?.data || runtime.app()?.data;
-      const cachedTabs = pageData?.contents?.singleColumnMusicWatchNextResultsRenderer?.tabbedRenderer?.watchNextTabbedResultsRenderer?.tabs;
-      if (Array.isArray(cachedTabs)) {
-        const tab = cachedTabs.find((item) => item?.tabRenderer?.endpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType === "MUSIC_PAGE_TYPE_TRACK_LYRICS");
-        const id = tab?.tabRenderer?.endpoint?.browseEndpoint?.browseId;
-        if (id) return id;
-      }
-      const app = runtime.app();
-      const manager = app?.networkManager;
-      if (!manager?.fetch || !info.videoId) return null;
-      const fetchPromise = manager.fetch("/next?prettyPrint=false", { videoId: info.videoId, signal }).catch(() => null);
-      const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(null), 150));
-      const data = await Promise.race([fetchPromise, timeoutPromise]);
-      if (epoch !== currentTrackEpoch || signal?.aborted || !data) return null;
-      const tabs = data?.contents?.singleColumnMusicWatchNextResultsRenderer?.tabbedRenderer?.watchNextTabbedResultsRenderer?.tabs;
-      if (!Array.isArray(tabs)) return null;
-      const tab = tabs.find((item) => item?.tabRenderer?.endpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType === "MUSIC_PAGE_TYPE_TRACK_LYRICS");
-      return tab?.tabRenderer?.endpoint?.browseEndpoint?.browseId || null;
-    } catch {
-      return null;
+  function stillCurrent(info, epoch, signal) {
+    if (epoch !== currentTrackEpoch || signal?.aborted) return false;
+    const liveId = currentVideoId();
+    if (validVideoId(info.videoId) && liveId && info.videoId !== liveId) return false;
+    if (activeTrack && lyricCacheKey(activeTrack) !== lyricCacheKey(info)) return false;
+    // A corrected title/artist or a switched video can appear before the
+    // DOM track-change event. Do not paint that just-completed old lookup.
+    if (activeTrack && typeof window.__ytmLyricsTrack === "function") {
+      try {
+        return lyricCacheKey(infoFromMetadata(window.__ytmLyricsTrack(), liveId)) === lyricCacheKey(info);
+      } catch { return false; }
     }
+    return true;
   }
+
+  async function resolveYtmBrowseId(info, epoch, signal) {
+    if (!validVideoId(info.videoId) || currentVideoId() !== info.videoId || !stillCurrent(info, epoch, signal)) return null;
+    let timeout;
+    try {
+      // Old watch-page DOM data may describe the previous song even when both
+      // Media Session and the actual playing video have already advanced.
+      const manager = runtime.app?.()?.networkManager;
+      if (!manager?.fetch) return null;
+      const fetchPromise = Promise.resolve(manager.fetch("/next?prettyPrint=false", { videoId: info.videoId, signal })).catch(() => null);
+      const timeoutPromise = new Promise(resolve => { timeout = setTimeout(() => resolve(null), 150); });
+      const data = await Promise.race([fetchPromise, timeoutPromise]);
+      if (!data || currentVideoId() !== info.videoId || !stillCurrent(info, epoch, signal)) return null;
+      const watch = data.contents?.singleColumnMusicWatchNextResultsRenderer;
+      const ids = [data.currentVideoEndpoint?.watchEndpoint?.videoId, watch?.currentVideoEndpoint?.watchEndpoint?.videoId,
+        data.playerResponse?.videoDetails?.videoId].filter(validVideoId);
+      if (!ids.length || ids.some(id => id !== info.videoId)) return null;
+      const tabs = watch?.tabbedRenderer?.watchNextTabbedResultsRenderer?.tabs;
+      if (!Array.isArray(tabs)) return null;
+      const tab = tabs.find(item => item?.tabRenderer?.endpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType === "MUSIC_PAGE_TYPE_TRACK_LYRICS");
+      return tab?.tabRenderer?.endpoint?.browseEndpoint?.browseId || null;
+    } catch { return null; }
+    finally { if (timeout) clearTimeout(timeout); }
+  }
+
+  const lyricsQuery = info => ({
+    title: String(info.title || ""),
+    artist: String(info.artist || ""),
+    album: info.album ? String(info.album) : null,
+    duration: Number(info.songDuration) > 0 ? Number(info.songDuration) : 0,
+    video_id: validVideoId(info.videoId) ? info.videoId : null,
+  });
 
   async function fetchUnified(info, epoch = currentTrackEpoch, signal = null) {
-    if (epoch !== currentTrackEpoch || signal?.aborted || typeof runtime.lyrics !== "function") {
-      return null;
-    }
+    if (!stillCurrent(info, epoch, signal) || typeof runtime.lyrics !== "function") return null;
     const browseId = await resolveYtmBrowseId(info, epoch, signal);
-    if (epoch !== currentTrackEpoch || signal?.aborted) return null;
-    const query = {
-      title: String(info.title || ""),
-      artist: String(info.artist || ""),
-      album: info.album ? String(info.album) : null,
-      duration: Number(info.songDuration) > 0 ? Number(info.songDuration) : 0,
-    };
-    if (browseId) {
-      query.browse_id = String(browseId);
-    }
-    return nativeLyrics(query, epoch, signal);
+    if (!stillCurrent(info, epoch, signal)) return null;
+    const query = lyricsQuery(info);
+    if (browseId) query.browse_id = String(browseId);
+    return nativeLyrics(query, info, epoch, signal);
   }
 
-  // native lyrics lookup
   async function fetchLrcLib(info, epoch = currentTrackEpoch, signal = null) {
-    if (epoch !== currentTrackEpoch || signal?.aborted || typeof runtime.lyrics !== "function") {
-      return null;
-    }
-    return nativeLyrics({
-      title: String(info.title || ""),
-      artist: String(info.artist || ""),
-      album: info.album ? String(info.album) : null,
-      duration: Number(info.songDuration) > 0 ? Number(info.songDuration) : 0,
-    }, epoch, signal);
+    if (!stillCurrent(info, epoch, signal) || typeof runtime.lyrics !== "function") return null;
+    return nativeLyrics(lyricsQuery(info), info, epoch, signal);
   }
 
-  async function nativeLyrics(query, epoch, signal) {
-    if (typeof runtime.lyrics !== "function") return null;
+  async function nativeLyrics(query, info, epoch, signal) {
     const response = await runtime.lyrics(query);
-    if (epoch !== currentTrackEpoch || signal?.aborted || !response?.body) return null;
+    if (!stillCurrent(info, epoch, signal) || !response?.body) return null;
     try {
       const data = JSON.parse(response.body);
       return data && (data.lines?.length || data.lyrics) ? data : null;
-    } catch {
-      return null;
-    }
+    } catch { return null; }
   }
 
   function formatTime(ms) {
@@ -1737,7 +1684,7 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
     if (!container) return;
 
     if (activeTrack) {
-      const entry = CACHE.get(activeTrack.videoId);
+      const entry = CACHE.get(lyricCacheKey(activeTrack));
       if (entry?.selectedProvider && PROVIDERS.includes(entry.selectedProvider)) {
         currentProvider = entry.selectedProvider;
       } else {
@@ -1782,8 +1729,12 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
     });
     container.appendChild(syncBtn);
 
-    if (!current || current.state === "fetching") {
-      renderLoadingKaomoji(vlist);
+    if (!activeTrack) {
+      renderLyricsStatus(vlist, "Текст песни недоступен");
+      return;
+    }
+    if (!current || current.state === "fetching" || current.state === "idle") {
+      renderLyricsStatus(vlist, "Загрузка текста…");
       return;
     }
     if (current.state === "error") {
@@ -1798,7 +1749,7 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
       renderPlain(vlist, current.data.lyrics, version);
       return;
     }
-    renderNotFoundKaomoji(vlist);
+    renderLyricsStatus(vlist, "Текст песни недоступен");
   }
 
   function pickerButton(glyph, className, onClick) {
@@ -1858,17 +1809,12 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
     return center;
   }
 
-  function renderLoadingKaomoji(target) {
+  function renderLyricsStatus(target, message) {
+    target.classList?.add("is-status");
     const box = document.createElement("div");
-    box.className = "kaomoji-container";
-    box.textContent = "{ (>_<) }";
-    target.appendChild(box);
-  }
-
-  function renderNotFoundKaomoji(target) {
-    const box = document.createElement("div");
-    box.className = "kaomoji-container";
-    box.textContent = "＼(〇_ｏ)／";
+    box.className = "ytm-lyrics-status";
+    box.textContent = message;
+    box.setAttribute?.("role", "status");
     target.appendChild(box);
   }
 
@@ -1892,7 +1838,7 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
 
   function retryCurrentProvider(version) {
     if (!activeTrack) return;
-    const entry = CACHE.get(activeTrack.videoId);
+    const entry = CACHE.get(lyricCacheKey(activeTrack));
     if (!entry) return;
     fetchProvider(currentProvider, activeTrack, entry).then(() => {
       if (version === renderVersion) render();
@@ -2466,20 +2412,9 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
       return;
     }
 
-    const isDifferent =
-      activeTrack?.videoId !== info.videoId ||
-      activeTrack?.title !== info.title ||
-      activeTrack?.artist !== info.artist;
-    const prevDuration = activeTrack?.songDuration || 0;
-    const hasSyncedAlready = Boolean(CACHE.get(info.videoId)?.providers?.Unified?.data?.lines?.length);
-    const durationChanged = Boolean(
-      activeTrack &&
-      info.songDuration > 0 &&
-      !hasSyncedAlready &&
-      (prevDuration <= 0 || Math.abs(prevDuration - info.songDuration) > 6)
-    );
+    const isDifferent = lyricCacheKey(activeTrack) !== lyricCacheKey(info);
 
-    if (isDifferent || durationChanged || force) {
+    if (isDifferent || force) {
       if (currentAbortController) {
         currentAbortController.abort();
         currentAbortController = null;
@@ -2499,6 +2434,16 @@ html[data-ytm-lyrics-tab-active="true"] #${CONTAINER_ID} .synced-lyrics-vlist::-
       if (!isHidden && tabActive) {
         ensureTrack(info, epoch, signal);
         render();
+      } else {
+        // Invalidate the hidden old sheet as well; reopening may hit the new cache.
+        renderVersion++;
+        stopUpdateInterval();
+        resizeObserver?.disconnect();
+        resizeObserver = null;
+        currentLineElements = [];
+        renderedTimes = [];
+        currentLineOffsets = null;
+        document.getElementById(CONTAINER_ID)?.remove();
       }
     }
   }

@@ -216,7 +216,9 @@ pub fn handle_title(window: &WebviewWindow, title: &str, state: &AppState) {
                 .value
                 .clone()
                 .and_then(|value| serde_json::from_value::<lyrics::TrackQuery>(value).ok())
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .with_current(controls::current_track(window.app_handle())
+                    .as_ref().map(lyrics::TrackQuery::from_track));
             let window = window.clone();
             thread::spawn(move || {
                 let response = match lyrics::lookup(&query) {

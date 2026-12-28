@@ -351,7 +351,7 @@ test("fetchLrcLib delegates lookup to the native lyrics bridge", async () => {
   };
 
   const res = await plugin.fetchLrcLib({ title: "Song", artist: "Artist", album: "Album", songDuration: 181.4 }, 0);
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ title: "Song", artist: "Artist", album: "Album", duration: 181.4 }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ title: "Song", artist: "Artist", album: "Album", duration: 181.4, video_id: null }]);
   assert.equal(res.lines[0].text, "Hi");
 });
 
@@ -653,7 +653,7 @@ test("main synced lyrics keep the correct active line and re-center only on expl
       setup(rows) {
         running = true;
         activeTrack = window.__lyricsFixtureTrack;
-        CACHE.set("fixture",{providers:{Unified:{data:{lines:[{timeInMs:0},{timeInMs:10000},{timeInMs:28000}]}}}});
+        CACHE.set(lyricCacheKey(activeTrack),{providers:{Unified:{data:{lines:[{timeInMs:0},{timeInMs:10000},{timeInMs:28000}]}}}});
         this.replaceRows(rows);
         bindMediaListeners();
         window.addEventListener("ytm-clock-change", clockChangeListener);

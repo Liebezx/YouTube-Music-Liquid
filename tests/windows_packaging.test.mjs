@@ -37,11 +37,11 @@ test("application versions stay aligned", () => {
     new URL("../src-tauri/Cargo.toml", import.meta.url),
     "utf8",
   );
-  assert.equal(packageJson.version, "7.8.0");
-  assert.equal(packageLock.version, "7.8.0");
-  assert.equal(packageLock.packages[""].version, "7.8.0");
-  assert.equal(tauriConfig.version, "7.8.0");
-  assert.match(cargoToml, /^version = "7\.8\.0"$/m);
+  assert.equal(packageJson.version, "7.8.1");
+  assert.equal(packageLock.version, "7.8.1");
+  assert.equal(packageLock.packages[""].version, "7.8.1");
+  assert.equal(tauriConfig.version, "7.8.1");
+  assert.match(cargoToml, /^version = "7\.8\.1"$/m);
 });
 
 test("portable releases do not contact a previous project's update service", () => {

@@ -1,4 +1,4 @@
-// Unified multi-provider lyrics lookup (YTMusic + LRCLib + LyricsPlus + NetEase + KuGou + LyricsOVH)
+// Unified verified multi-provider lyrics lookup (YTMusic + LRCLib + LyricsPlus + NetEase + KuGou)
 
 use base64::Engine as _;
 use regex::Regex;
@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Mutex, OnceLock,
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -22,12 +22,12 @@ const NETEASE_SEARCH_URL: &str = "https://music.163.com/api/cloudsearch/pc";
 const NETEASE_LYRIC_URL: &str = "https://music.163.com/api/song/lyric";
 const KUGOU_SEARCH_URL: &str = "https://lyrics.kugou.com/search";
 const KUGOU_DOWNLOAD_URL: &str = "https://lyrics.kugou.com/download";
-const LYRICSOVH_BASE: &str = "https://api.lyrics.ovh/v1";
 const TRANSLATE_URL: &str = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t";
 const YTM_BROWSE_URL: &str = "https://ytmbrowseproxy.zvz.be/browse?prettyPrint=false";
 
 const MAX_BROWSE_ID_LEN: usize = 96;
 const MAX_CACHE_ITEMS: usize = 64;
+const NEGATIVE_CACHE_SECONDS: u64 = 30;
 const MAX_TRANSLATE_CACHE_ITEMS: usize = 1024;
 const MAX_TRANSLATE_LINES_PER_SONG: usize = 250;
 const TRANSLATE_CHUNK_SIZE: usize = 18;
@@ -50,6 +50,8 @@ pub struct TrackQuery {
     pub album: Option<String>,
     #[serde(default)]
     pub duration: f64,
+    #[serde(default)]
+    pub video_id: Option<String>,
     #[serde(default)]
     pub browse_id: Option<String>,
 }
@@ -173,40 +175,150 @@ struct RaceMsg {
     ytm_err: Option<String>,
 }
 
-fn cache_store() -> &'static Mutex<HashMap<String, LyricsResult>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, LyricsResult>>> = OnceLock::new();
+struct CachedLookup {
+    loaded_at: Instant,
+    used_browse_hint: bool,
+    result: Result<Option<LyricsResult>, String>,
+}
+type LookupSlot = Arc<OnceLock<CachedLookup>>;
+
+fn cache_store() -> &'static Mutex<HashMap<String, LookupSlot>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, LookupSlot>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn cache_key(query: &TrackQuery) -> String {
-    format!(
-        "{}|{}|{}|{}",
-        query.browse_id.as_deref().unwrap_or(""),
-        query.artist.trim().to_lowercase(),
-        query.title.trim().to_lowercase(),
-        query.duration.round() as i64
-    )
+fn valid_video_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Fast-racing unified lookup: checks instant cache first, launches YTMusic + LRCLib +
-/// LyricsPlus + NetEase + KuGou concurrently via mpsc channel and returns immediately on
-/// the first synced match (with a tiny grace window for official YTMusic/Apple Music timing).
-pub fn lookup(query: &TrackQuery) -> Result<Option<LyricsResult>, String> {
-    let key = cache_key(query);
-    if !key.trim().is_empty() {
-        if let Ok(guard) = cache_store().lock() {
-            if let Some(hit) = guard.get(&key) {
-                if has_usable_synced_lines(hit) {
-                    return Ok(Some(hit.clone()));
-                }
-            }
+fn video_id_from_url(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    if url.scheme() != "https" || url.host_str() != Some("music.youtube.com") || url.path() != "/watch" {
+        return None;
+    }
+    url.query_pairs().find(|(name, value)| name == "v" && valid_video_id(value))
+        .map(|(_, value)| value.into_owned())
+}
+
+impl TrackQuery {
+    pub(crate) fn from_track(track: &crate::presence::TrackMetadata) -> Self {
+        Self {
+            title: track.title.clone(),
+            artist: track.artist.clone().unwrap_or_default(),
+            album: track.album.clone(),
+            duration: track.duration_seconds.unwrap_or_default() as f64,
+            video_id: track.url.as_deref().and_then(video_id_from_url),
+            browse_id: None,
         }
     }
 
+    pub(crate) fn same_track_identity(&self, other: &Self) -> bool {
+        self.video_id == other.video_id
+            && normalized_identity_field(&self.title) == normalized_identity_field(&other.title)
+            && normalized_identity_field(&self.artist) == normalized_identity_field(&other.artist)
+    }
+
+    pub(crate) fn with_current(mut self, current: Option<Self>) -> Self {
+        // A stale page may still have a queued browse endpoint. Only a matching
+        // current verified video can corroborate that hint. The actual host's
+        // duration and album also give both lyric surfaces the same cache key.
+        if let Some(mut actual) = current.filter(|actual| actual.same_track_identity(&self)) {
+            actual.browse_id = if actual.video_id.as_deref().is_some_and(valid_video_id) {
+                self.browse_id.take()
+            } else { None };
+            return actual;
+        }
+        self.browse_id = None;
+        self
+    }
+}
+
+fn normalized_identity_field(value: &str) -> String {
+    collapse_whitespace(value).to_lowercase()
+}
+
+pub(crate) fn cache_key(query: &TrackQuery) -> String {
+    // The optional lyrics browse endpoint is a source hint, not track identity.
+    // Both the web tab and native tray use this same structured recording key.
+    serde_json::to_string(&(
+        query.video_id.as_deref().filter(|id| valid_video_id(id)),
+        normalized_identity_field(&query.artist),
+        normalized_identity_field(&query.title),
+        normalized_identity_field(query.album.as_deref().unwrap_or_default()),
+        query.duration.round() as i64,
+    )).unwrap_or_default()
+}
+
+fn has_verified_browse_hint(query: &TrackQuery) -> bool {
+    query.video_id.as_deref().is_some_and(valid_video_id) &&
+        query.browse_id.as_deref().is_some_and(is_valid_browse_id)
+}
+
+fn lookup_slot(key: &str, wants_browse_hint: bool) -> LookupSlot {
+    let Ok(mut cache) = cache_store().lock() else { return Arc::new(OnceLock::new()); };
+    if let Some(slot) = cache.get(key) {
+        let stale = slot.get().is_some_and(|entry| {
+            !entry.result.as_ref().is_ok_and(|result| result.is_some()) &&
+                (entry.loaded_at.elapsed() >= Duration::from_secs(NEGATIVE_CACHE_SECONDS) ||
+                    (wants_browse_hint && !entry.used_browse_hint))
+        });
+        if !stale { return Arc::clone(slot); }
+    }
+    cache.remove(key);
+    if cache.len() >= MAX_CACHE_ITEMS {
+        let oldest = cache.iter().filter_map(|(key, slot)| slot.get().map(|entry| (key, entry.loaded_at)))
+            .min_by_key(|(_, at)| *at).map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest { cache.remove(&oldest); }
+    }
+    let slot = Arc::new(OnceLock::new());
+    if cache.len() < MAX_CACHE_ITEMS { cache.insert(key.to_owned(), Arc::clone(&slot)); }
+    slot
+}
+
+fn lookup_with(query: &TrackQuery, load: impl FnOnce(&TrackQuery) -> Result<Option<LyricsResult>, String>) -> Result<Option<LyricsResult>, String> {
+    if query.title.trim().is_empty() || query.artist.trim().is_empty() {
+        return Ok(None);
+    }
+    let key = cache_key(query);
+    let wants_browse_hint = has_verified_browse_hint(query);
+    let mut load = Some(load);
+    loop {
+        let slot = lookup_slot(&key, wants_browse_hint);
+        // Concurrent main/tray requests share one completed result, including
+        // plain lyrics or a short-lived miss. The map lock is never held on I/O.
+        let entry = slot.get_or_init(|| {
+            let result = load.take().expect("only one lookup initiated by this caller")(query);
+            CachedLookup { loaded_at: Instant::now(), used_browse_hint: wants_browse_hint, result }
+        });
+        // If the tray resolved a miss before a verified page hint arrived,
+        // permit exactly one shared lookup with that new evidence. Never replace
+        // positive verified lyrics, and do not retry a hint that already failed.
+        if wants_browse_hint && !entry.used_browse_hint &&
+            !entry.result.as_ref().is_ok_and(|result| result.is_some()) {
+            continue;
+        }
+        return entry.result.clone();
+    }
+}
+
+/// Nonblocking peek: an open tray with a previous miss can pick up a result
+/// obtained by the main tab, without waiting for another provider request.
+pub(crate) fn cached_result(query: &TrackQuery) -> Option<LyricsResult> {
+    let cache = cache_store().lock().ok()?;
+    cache.get(&cache_key(query))?.get()?.result.as_ref().ok()?.as_ref().cloned()
+}
+
+pub fn lookup(query: &TrackQuery) -> Result<Option<LyricsResult>, String> {
+    lookup_with(query, lookup_uncached)
+}
+
+/// Race only independently verified provider results. An official browse hint
+/// is accepted only with a verified video identity supplied by the page bridge.
+fn lookup_uncached(query: &TrackQuery) -> Result<Option<LyricsResult>, String> {
     let (tx, rx) = mpsc::channel::<RaceMsg>();
     let mut expected = 0usize;
 
-    if let Some(browse_id) = query.browse_id.clone() {
+    if let Some(browse_id) = query.browse_id.clone().filter(|_| has_verified_browse_hint(query)) {
         let tx_ytm = tx.clone();
         let q = query.clone();
         expected += 1;
@@ -285,7 +397,6 @@ pub fn lookup(query: &TrackQuery) -> Result<Option<LyricsResult>, String> {
             ytm_error = msg.ytm_err;
             if let Some(scored) = msg.result {
                 if has_usable_synced_lines(&scored.result) {
-                    store_cache(&key, &scored.result);
                     return Ok(Some(scored.result));
                 }
                 ytm_fallback = Some(scored.result);
@@ -312,34 +423,9 @@ pub fn lookup(query: &TrackQuery) -> Result<Option<LyricsResult>, String> {
         return Err(err);
     }
 
-    if let Some(best) = select_best_unified(ytm_fallback, external) {
-        if has_usable_synced_lines(&best) {
-            store_cache(&key, &best);
-        }
-        return Ok(Some(best));
-    }
-
-    if !query.title.trim().is_empty() {
-        if let Some(ovh) = lookup_lyrics_ovh(query) {
-            return Ok(Some(ovh));
-        }
-    }
-
-    Ok(None)
-}
-
-fn store_cache(key: &str, value: &LyricsResult) {
-    if key.trim().is_empty() {
-        return;
-    }
-    if let Ok(mut guard) = cache_store().lock() {
-        if guard.len() >= MAX_CACHE_ITEMS {
-            if let Some(stale) = guard.keys().next().cloned() {
-                guard.remove(&stale);
-            }
-        }
-        guard.insert(key.to_string(), value.clone());
-    }
+    // Lyrics.ovh returns no response identity with which to verify its plain
+    // text. Missing is safer than displaying another song.
+    Ok(select_best_unified(ytm_fallback, external))
 }
 
 fn translate_cache_store() -> &'static Mutex<HashMap<String, Option<String>>> {
@@ -747,7 +833,7 @@ fn lookup_lrclib_scored(query: &TrackQuery) -> Option<ScoredLyrics> {
         return None;
     }
     let client = client().ok()?;
-    let clean_title = clean_song_title(&query.title);
+    let clean_title = semantic_song_title(&query.title);
     let clean_art = clean_artist(&query.artist);
     let primary_art = primary_artist_token(&clean_art);
 
@@ -923,7 +1009,7 @@ fn lookup_lyricsplus(query: &TrackQuery) -> Option<ScoredLyrics> {
         return None;
     }
     let client = client().ok()?;
-    let clean_title = clean_song_title(&query.title);
+    let clean_title = semantic_song_title(&query.title);
     let primary_art = primary_artist_token(&clean_artist(&query.artist));
     if clean_title.is_empty() || primary_art.is_empty() {
         return None;
@@ -966,48 +1052,13 @@ fn parse_lyricsplus_json(json: &serde_json::Value, query: &TrackQuery) -> Option
         return None;
     }
 
-    let meta = json
-        .get("selectedSongMetadata")
-        .or_else(|| json.get("metadata"));
-    let meta_title = meta
-        .and_then(|m| m.get("title"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(&query.title);
-    let meta_artist = meta
-        .and_then(|m| m.get("artist"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(&query.artist);
-    let meta_duration = meta
-        .and_then(|m| m.get("duration"))
-        .and_then(serde_json::Value::as_f64)
-        .unwrap_or(0.0);
-
-    let match_score = if meta.is_some()
-        && meta
-            .and_then(|m| m.get("title"))
-            .and_then(serde_json::Value::as_str)
-            .is_some()
-    {
-        let strict = score_candidate_mode(
-            meta_artist,
-            meta_title,
-            meta_duration,
-            query,
-            MatchMode::Strict,
-        );
-        if strict > 0.0 {
-            strict
-        } else {
-            score_candidate_mode(
-                meta_artist,
-                meta_title,
-                meta_duration,
-                query,
-                MatchMode::Relaxed,
-            )
-        }
-    } else {
-        0.9
+    let meta = json.get("selectedSongMetadata").or_else(|| json.get("metadata"))?;
+    let meta_title = meta.get("title").and_then(serde_json::Value::as_str)?;
+    let meta_artist = meta.get("artist").and_then(serde_json::Value::as_str)?;
+    let meta_duration = meta.get("duration").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+    let strict = score_candidate_mode(meta_artist, meta_title, meta_duration, query, MatchMode::Strict);
+    let match_score = if strict > 0.0 { strict } else {
+        score_candidate_mode(meta_artist, meta_title, meta_duration, query, MatchMode::Relaxed)
     };
 
     if match_score <= 0.0 {
@@ -1121,7 +1172,7 @@ fn lookup_netease(query: &TrackQuery) -> Option<ScoredLyrics> {
         return None;
     }
     let client = client().ok()?;
-    let clean_title = clean_song_title(&query.title);
+    let clean_title = semantic_song_title(&query.title);
     let clean_art = clean_artist(&query.artist);
     let primary_art = primary_artist_token(&clean_art);
     let search_q = format!(
@@ -1273,7 +1324,7 @@ fn lookup_kugou(query: &TrackQuery) -> Option<ScoredLyrics> {
         return None;
     }
     let client = client().ok()?;
-    let clean_title = clean_song_title(&query.title);
+    let clean_title = semantic_song_title(&query.title);
     let primary_art = primary_artist_token(&clean_artist(&query.artist));
     let keyword = if primary_art.is_empty() {
         clean_title.clone()
@@ -1406,42 +1457,6 @@ fn lookup_kugou(query: &TrackQuery) -> Option<ScoredLyrics> {
     None
 }
 
-/// Last-resort plain lyrics lookup via Lyrics.ovh when no source provides synced or plain text.
-fn lookup_lyrics_ovh(query: &TrackQuery) -> Option<LyricsResult> {
-    let clean_title = clean_song_title(&query.title);
-    let primary_art = primary_artist_token(&clean_artist(&query.artist));
-    if clean_title.is_empty() || primary_art.is_empty() {
-        return None;
-    }
-    let client = client().ok()?;
-    let Ok(mut url) = url::Url::parse(LYRICSOVH_BASE) else {
-        return None;
-    };
-    if let Ok(mut segs) = url.path_segments_mut() {
-        segs.push(&primary_art).push(&clean_title);
-    }
-    let resp = client
-        .get(url)
-        .timeout(Duration::from_millis(2500))
-        .send()
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let json: serde_json::Value = resp.json().ok()?;
-    let raw = json.get("lyrics").and_then(serde_json::Value::as_str)?;
-    let cleaned = raw.replace("\r\n", "\n").trim().to_string();
-    if cleaned.len() < 12 {
-        return None;
-    }
-    Some(LyricsResult {
-        title: query.title.clone(),
-        artists: vec![query.artist.clone()],
-        lines: None,
-        lyrics: Some(cleaned),
-    })
-}
-
 fn strip_lrc_to_plain(raw: &str) -> String {
     let p = patterns();
     raw.lines()
@@ -1544,6 +1559,7 @@ fn parse_retry_after(value: &str) -> u64 {
 struct Patterns {
     suffixes: Vec<Regex>,
     leading_number: Regex,
+    title_descriptor: Regex,
     brackets: Regex,
     dash_suffix: Regex,
     featuring: Regex,
@@ -1571,16 +1587,17 @@ fn patterns() -> &'static Patterns {
             .into_iter()
             .map(compile)
             .collect(),
-            leading_number: compile(r"^\d+[\s.-]+\s*"),
+            leading_number: compile(r"^\d+[.\-]\s+"),
+            title_descriptor: compile(r"(?i)\s*[\[(](?:(?:official\s+)?(?:music\s+)?(?:audio|video|lyrics?|lyric\s+video|visualizer)|remaster(?:ed)?(?:\s+(?:19|20)\d\d)?|(?:19|20)\d\d\s+remaster(?:ed)?|4k|hd|hq|(?:feat|ft)\.?\s+[^\])]+)[\])]"),
             brackets: compile(r"[(\[{][^)\]}]*[)\]}]"),
-            dash_suffix: compile(r"(?i)\s*-\s*(official|audio|video|lyrics?|visualizer|remaster(ed)?|demo|live|extended|draft|special edition|deluxe).*$"),
+            dash_suffix: compile(r"(?i)\s*-\s*(?:(?:official\s+)?(?:music\s+)?(?:audio|video|lyrics?|lyric\s+video|visualizer)|remaster(?:ed)?(?:\s+(?:19|20)\d\d)?|(?:19|20)\d\d\s+remaster(?:ed)?)\s*$"),
             featuring: compile(r"(?i)\s+(feat|ft)\.?\s+.*$"),
             whitespace: compile(r"\s+"),
             timestamp: compile(r"^\[(\d+):(\d+)(?:[.,:](\d+))?\]"),
             tag: compile(r"^\[(\w+):\s*(.+?)\s*\]$"),
             word: compile(r"<(\d+):(\d+)(?:[.,:](\d+))?>\s*(\S+)"),
             section: compile(r"(?i)^\[(verse|chorus|bridge|intro|outro|hook|interlude)[^\]]*\]\s*"),
-            artist_split: compile(r"(?i)(?:,|&|/|×|\s+x\s+|\s+и\s+|\s+feat\.?\s+|\s+ft\.?\s+|\s+при уч\.?\s+|\s+with\s+)"),
+            artist_split: compile(r"(?i)(?:,|&|×|\s+[/x]\s+|\s+и\s+|\s+feat\.?\s+|\s+ft\.?\s+|\s+при уч\.?\s+|\s+with\s+)"),
             credit_prefix: compile(r"(?i)^(?:作词|作曲|编曲|制作人|监制|混音|母带|录音|词|曲|和声|吉他|贝斯|鼓|键盘|Lyrics\s*by|Music\s*by|Composed\s*by|Arranged\s*by|Produced\s*by|Written\s*by|Mixed\s*by)\s*[:：]"),
         }
     })
@@ -1598,14 +1615,20 @@ fn cleanup_name(name: &str) -> String {
     value.trim().to_string()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn clean_song_title(title: &str) -> String {
+    let value = patterns().leading_number.replace(title, "");
+    semantic_song_title(&value)
+}
+
+fn semantic_song_title(title: &str) -> String {
     let p = patterns();
-    let value = p.leading_number.replace(title, "");
-    let value = p.brackets.replace_all(&value, " ");
+    // A leading number can be the song name or series index, not a tracklist
+    // decoration. Preserve it for actual provider search and identity checks.
+    let value = p.title_descriptor.replace_all(title, " ");
     let value = p.dash_suffix.replace_all(&value, " ");
     let value = p.featuring.replace_all(&value, " ");
-    let value = p.whitespace.replace_all(&value, " ");
-    cleanup_name(value.trim())
+    collapse_whitespace(&value)
 }
 
 pub fn clean_artist(artist: &str) -> String {
@@ -1616,26 +1639,34 @@ pub fn clean_artist(artist: &str) -> String {
     cleanup_name(value.trim())
 }
 
+fn identity_words(raw: &str) -> String {
+    // Typography and punctuation may differ between catalogs, but words,
+    // numbers and meaningful version descriptors must not be guessed away.
+    let text: String = raw.to_lowercase().chars().filter_map(|c| {
+        if c.is_alphanumeric() { Some(c) }
+        else if matches!(c, '\'' | '’' | '‘') { None }
+        else { Some(' ') }
+    }).collect();
+    collapse_whitespace(&text)
+}
+
 fn split_artist_tokens(raw: &str) -> Vec<String> {
-    let cleaned = clean_artist(raw).to_lowercase();
-    let mut tokens: Vec<String> = patterns()
-        .artist_split
-        .split(&cleaned)
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(str::to_string)
-        .collect();
-    if tokens.is_empty() && !cleaned.is_empty() {
-        tokens.push(cleaned);
-    }
+    let mut tokens: Vec<String> = patterns().artist_split.split(raw)
+        .map(|part| {
+            let lower = part.trim().to_lowercase();
+            let stripped = lower.strip_suffix(" - topic").unwrap_or(&lower);
+            let stripped = stripped.strip_suffix("vevo").unwrap_or(stripped);
+            identity_words(stripped)
+        })
+        .filter(|part| !part.is_empty()).collect();
+    tokens.sort();
+    tokens.dedup();
     tokens
 }
 
 fn primary_artist_token(raw: &str) -> String {
-    split_artist_tokens(raw)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| clean_artist(raw))
+    patterns().artist_split.split(raw).map(clean_artist)
+        .find(|part| !part.is_empty()).unwrap_or_else(|| clean_artist(raw))
 }
 
 fn strip_leading_artist_from_title(
@@ -1644,24 +1675,27 @@ fn strip_leading_artist_from_title(
     query_artist: &str,
 ) -> String {
     if let Some((prefix, rest)) = title_raw.split_once(" - ") {
-        let p_low = clean_artist(prefix).to_lowercase();
-        let rest_clean = clean_song_title(rest);
+        let p_low = identity_words(&clean_artist(prefix));
+        let rest_clean = semantic_song_title(rest);
         if !p_low.is_empty() && !rest_clean.is_empty() {
             let ca = split_artist_tokens(cand_artist);
             let qa = split_artist_tokens(query_artist);
             let prefix_matches_artist = ca
                 .iter()
                 .chain(qa.iter())
-                .any(|tok| dice(&p_low, tok) >= 0.72 || jaro_winkler(&p_low, tok) >= 0.82);
+                .any(|tok| *tok == p_low)
+                || p_low == identity_words(&clean_artist(cand_artist))
+                || p_low == identity_words(&clean_artist(query_artist));
             if prefix_matches_artist {
                 return rest_clean;
             }
         }
     }
-    clean_song_title(title_raw)
+    semantic_song_title(title_raw)
 }
 
-// bigram dice coefficient
+// bigram dice coefficient (Unicode regression test)
+#[cfg(test)]
 fn dice(first: &str, second: &str) -> f64 {
     if first.is_empty() || second.is_empty() {
         return 0.0;
@@ -1691,6 +1725,7 @@ fn dice(first: &str, second: &str) -> f64 {
     (2.0 * intersection as f64) / (first.len() + second.len() - 2) as f64
 }
 
+#[cfg(test)]
 fn jaro_winkler(left: &str, right: &str) -> f64 {
     if left == right {
         return 1.0;
@@ -1738,23 +1773,6 @@ fn jaro_winkler(left: &str, right: &str) -> f64 {
     jaro + prefix * 0.1 * (1.0 - jaro)
 }
 
-fn similarity(
-    target_raw: &str,
-    target_clean: &str,
-    candidate_raw: &str,
-    candidate_clean: &str,
-) -> f64 {
-    [
-        dice(target_clean, candidate_clean),
-        dice(target_raw, candidate_clean),
-        dice(target_clean, candidate_raw),
-        jaro_winkler(target_clean, candidate_clean),
-        jaro_winkler(target_raw, candidate_clean),
-    ]
-    .into_iter()
-    .fold(0.0, f64::max)
-}
-
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn score_candidate(artist: &str, title: &str, duration: f64, query: &TrackQuery) -> f64 {
     score_candidate_mode(artist, title, duration, query, MatchMode::Strict)
@@ -1767,65 +1785,31 @@ fn score_candidate_mode(
     query: &TrackQuery,
     mode: MatchMode,
 ) -> f64 {
-    if artist.is_empty() || title.is_empty() {
-        return -1.0;
-    }
-    let query_title_clean = strip_leading_artist_from_title(&query.title, artist, &query.artist);
-    let cand_title_clean = strip_leading_artist_from_title(title, artist, &query.artist);
+    let query_title = identity_words(&strip_leading_artist_from_title(&query.title, artist, &query.artist));
+    let candidate_title = identity_words(&strip_leading_artist_from_title(title, artist, &query.artist));
+    if query_title.is_empty() || query_title != candidate_title { return -1.0; }
 
-    let title_sim = similarity(
-        &query.title.to_lowercase(),
-        &query_title_clean.to_lowercase(),
-        &title.to_lowercase(),
-        &cand_title_clean.to_lowercase(),
-    );
-
-    let mut artist_sim = similarity(
-        &query.artist.to_lowercase(),
-        &clean_artist(&query.artist).to_lowercase(),
-        &artist.to_lowercase(),
-        &clean_artist(artist).to_lowercase(),
-    );
     let q_tokens = split_artist_tokens(&query.artist);
     let c_tokens = split_artist_tokens(artist);
-    for qt in &q_tokens {
-        for ct in &c_tokens {
-            let pair = dice(qt, ct).max(jaro_winkler(qt, ct));
-            if pair > artist_sim {
-                artist_sim = pair;
-            }
-        }
-    }
-
-    match mode {
-        MatchMode::Strict => {
-            if title_sim < 0.65 || artist_sim < 0.55 {
-                return -1.0;
-            }
-        }
-        MatchMode::Relaxed => {
-            if title_sim < 0.84 || artist_sim < 0.78 {
-                return -1.0;
-            }
-        }
-    }
-
-    let mut score = title_sim * 0.6 + artist_sim * 0.4;
-    if query.duration > 0.0 && duration > 0.0 {
+    if q_tokens.is_empty() || c_tokens.is_empty() ||
+        !q_tokens.iter().any(|q| c_tokens.iter().any(|c| c == q)) { return -1.0; }
+    let exact_artists = q_tokens == c_tokens;
+    let durations_known = query.duration.is_finite() && query.duration > 0.0 &&
+        duration.is_finite() && duration > 0.0;
+    // A collaboration subset is only evidence with a matching duration.
+    // Missing duration cannot rescue a weak attribution or a different version.
+    if !durations_known && !exact_artists { return -1.0; }
+    let mut score = if exact_artists { 1.0 } else { 0.88 };
+    if durations_known {
         let diff = (duration - query.duration).abs();
         match mode {
             MatchMode::Strict => {
-                if diff > 4.5 {
-                    return -1.0;
-                }
+                if diff > 4.5 { return -1.0; }
                 score += if diff <= 2.0 { 0.14 } else { 0.06 };
             }
             MatchMode::Relaxed => {
-                // Allow slightly larger offset for video edits/remasters ONLY on high-confidence title+artist matches
-                if diff > 18.0 {
-                    return -1.0;
-                }
-                score += 0.02 - (diff / 100.0);
+                if !exact_artists || diff > 18.0 { return -1.0; }
+                score += 0.02 - diff / 100.0;
             }
         }
     }
@@ -1957,6 +1941,7 @@ mod tests {
             artist: artist.to_string(),
             album: None,
             duration,
+            video_id: None,
             browse_id: None,
         }
     }
@@ -2007,6 +1992,130 @@ mod tests {
         assert_eq!(clean_song_title("Song - Remastered 2011"), "Song");
         assert_eq!(clean_artist("Artist - Topic"), "Artist");
         assert_eq!(clean_artist("ArtistVEVO"), "Artist");
+    }
+
+    #[test]
+    fn rejects_numbered_and_meaningful_variant_title_mismatches() {
+        let q = query("Synthetic Orbit 3", "Maker A, Maker B, Maker C", 129.0);
+        for wrong in ["Synthetic Orbit", "Synthetic Orbit 2", "Synthetic Orbit 4", "Synthetic Orbit 3 (Live)", "Different Song"] {
+            for d in [0.0, 129.0] {
+                for mode in [MatchMode::Strict, MatchMode::Relaxed] {
+                    assert!(score_candidate_mode("Maker A", wrong, d, &q, mode) < 0.0, "{wrong}");
+                }
+            }
+        }
+        assert!(score_candidate("Maker A", "Synthetic Orbit 3", 129.0, &q) > 0.8);
+        assert!(score_candidate("Maker A", "Synthetic Orbit 3", 0.0, &q) < 0.0);
+        assert!(score_candidate("Maker A, Maker B, Maker C", "Synthetic Orbit 3 (Official Audio)", 0.0, &q) > 0.0);
+        assert!(score_candidate("Maker A, Maker B, Maker C", "Synthetic Orbit 3 (Remastered 2024)", 129.0, &q) > 0.0);
+        let q = query("Synthetic Orbit (Part 3)", "Maker A", 129.0);
+        assert!(score_candidate("Maker A", "Synthetic Orbit (Part 2)", 129.0, &q) < 0.0);
+        assert!(score_candidate("Maker A", "Synthetic Orbit", 129.0, &q) < 0.0);
+        assert!(score_candidate("Maker A", "Synthetic Orbit Part 3", 129.0, &q) > 0.0);
+        let q = query("3. Synthetic Orbit", "Maker A", 129.0);
+        assert!(score_candidate("Maker A", "2. Synthetic Orbit", 129.0, &q) < 0.0);
+        assert!(score_candidate("Maker A", "Synthetic Orbit", 129.0, &q) < 0.0);
+        assert!(score_candidate("Maker A", "3. Synthetic Orbit (Official Audio)", 129.0, &q) > 0.0);
+    }
+
+    #[test]
+    fn lyricsplus_requires_provider_identity_instead_of_relabeling_payload() {
+        let q = query("Synthetic Orbit 3", "Maker A, Maker B", 129.0);
+        let lines = serde_json::json!([{"time":1000,"duration":1000,"text":"Synthetic line one"},{"time":3000,"duration":1000,"text":"Synthetic line two"}]);
+        let make = |metadata: serde_json::Value| serde_json::json!({"selectedSongMetadata":metadata,"lyrics":&lines});
+        assert!(parse_lyricsplus_json(&serde_json::json!({"lyrics":&lines}), &q).is_none());
+        assert!(parse_lyricsplus_json(&make(serde_json::json!({"title":"Synthetic Orbit 3","duration":129})), &q).is_none());
+        assert!(parse_lyricsplus_json(&make(serde_json::json!({"title":"Synthetic Orbit 2","artist":"Maker A","duration":129})), &q).is_none());
+        assert!(parse_lyricsplus_json(&make(serde_json::json!({"title":"Synthetic Orbit 3","artist":"Maker A","duration":129})), &q).is_some());
+    }
+
+    #[test]
+    fn canonical_lookup_shares_positive_plain_and_missing_results_across_calls() {
+        let mut main = query("Synthetic cache identity 7", "Synthetic Artist", 111.0);
+        main.video_id = Some("abcdef12345".into());
+        main.browse_id = Some("SyntheticBrowse".into());
+        let mut tray = main.clone(); tray.browse_id = None;
+        assert_eq!(cache_key(&main), cache_key(&tray));
+        let wrong = TrackQuery { title: "Synthetic cache identity 8".into(), ..tray.clone() };
+        assert_ne!(cache_key(&main), cache_key(&wrong));
+        assert_ne!(cache_key(&main), cache_key(&TrackQuery { video_id: Some("abcdef12346".into()), ..tray.clone() }));
+        assert_ne!(cache_key(&main), cache_key(&TrackQuery { duration: 112.0, ..tray.clone() }));
+        assert!(main.same_track_identity(&tray)); assert!(!main.same_track_identity(&wrong));
+        assert_eq!(video_id_from_url("https://music.youtube.com/watch?v=abcdef12345"), Some("abcdef12345".into()));
+        assert_eq!(video_id_from_url("https://music.youtube.com/browse? v=abcdef12345"), None);
+        let expected = LyricsResult { title: main.title.clone(), artists: vec![main.artist.clone()], lines: None, lyrics: Some("Invented fixture sentence".into()) };
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let other_gate=Arc::clone(&gate);
+        let expected_clone=expected.clone();
+        let first = std::thread::spawn(move || lookup_with(&main, |_| {
+            other_gate.wait();
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(Some(expected_clone))
+        }));
+        gate.wait();
+        let second=lookup_with(&tray, |_| panic!("tray started an independent provider lookup")).unwrap();
+        assert_eq!(first.join().unwrap().unwrap(), second);
+        assert_eq!(second, Some(expected));
+        assert_eq!(lookup_with(&wrong, |_| Ok(None)).unwrap(), None);
+        assert_eq!(lookup_with(&wrong, |_| panic!("recent miss should be shared")).unwrap(), None);
+        assert_eq!(lookup_with(&TrackQuery::default(), |_| panic!("no verified metadata")).unwrap(), None);
+    }
+
+    #[test]
+    fn bridge_query_requires_matching_current_identity_to_keep_browse_hint() {
+        let mut main=query("Synthetic Bridge 3", "Synthetic Artist", 0.0);
+        main.video_id=Some("abcdef12345".into());
+        main.browse_id=Some("SyntheticBrowse".into());
+        let mut tray=main.clone(); tray.duration=129.0; tray.album=Some("Fixture album".into()); tray.browse_id=None;
+        let bound=main.clone().with_current(Some(tray.clone()));
+        assert_eq!(cache_key(&bound),cache_key(&tray));
+        assert_eq!(bound.browse_id.as_deref(),Some("SyntheticBrowse"));
+        for changed in [
+            TrackQuery { title:"Synthetic Bridge 2".into(), ..tray.clone() },
+            TrackQuery { video_id:Some("abcdef12346".into()), ..tray.clone() },
+            TrackQuery { artist:"Unrelated Artist".into(), ..tray.clone() },
+        ] {
+            let unbound=main.clone().with_current(Some(changed));
+            assert!(unbound.browse_id.is_none());
+            assert_eq!(cache_key(&unbound),cache_key(&main));
+        }
+        assert!(main.clone().with_current(None).browse_id.is_none());
+        let unknown=TrackQuery {video_id:None,..main};
+        assert!(unknown.clone().with_current(Some(unknown)).browse_id.is_none());
+    }
+
+    #[test]
+    fn verified_browse_hint_can_upgrade_only_cached_miss_including_in_flight() {
+        let fixture = |title: &str| {
+            let mut tray = query(title, "Synthetic Artist A", 177.0);
+            tray.video_id = Some("hintvid1234".into());
+            let mut main = tray.clone(); main.browse_id = Some("VerifiedBrowseHint".into());
+            let result = LyricsResult { title: tray.title.clone(), artists: vec![tray.artist.clone()],
+                lines: None, lyrics: Some("Invented verified sentence".into()) };
+            (tray, main, result)
+        };
+        let (tray, main, result) = fixture("Synthetic upgrade sequential");
+        assert_eq!(lookup_with(&tray, |_| Ok(None)).unwrap(), None);
+        assert_eq!(cached_result(&tray), None);
+        assert_eq!(lookup_with(&main, |_| Ok(Some(result.clone()))).unwrap(), Some(result.clone()));
+        assert_eq!(cached_result(&tray), Some(result.clone()));
+        assert_eq!(lookup_with(&tray, |_| panic!("shared success must be reused")).unwrap(), Some(result));
+        let (tray, main, result) = fixture("Synthetic upgrade concurrent");
+        let gate = Arc::new(std::sync::Barrier::new(2)); let other_gate=Arc::clone(&gate);
+        let t=tray.clone();
+        let first=std::thread::spawn(move || lookup_with(&t, |_| {
+            other_gate.wait();
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(None)
+        }));
+        gate.wait();
+        assert_eq!(lookup_with(&main, |_| Ok(Some(result.clone()))).unwrap(), Some(result.clone()));
+        assert_eq!(first.join().unwrap().unwrap(), None);
+        assert_eq!(cached_result(&tray), Some(result));
+        let (tray, main, _) = fixture("Synthetic hint miss");
+        assert_eq!(lookup_with(&tray, |_| Ok(None)).unwrap(), None);
+        assert_eq!(lookup_with(&main, |_| Ok(None)).unwrap(), None);
+        assert_eq!(lookup_with(&main, |_| panic!("verified miss must not retry immediately")).unwrap(), None);
     }
 
     #[test]

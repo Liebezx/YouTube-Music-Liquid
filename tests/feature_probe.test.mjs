@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const source = await readFile(new URL("../src-tauri/src/feature_probe.js", import.meta.url), "utf8");
 
-function createRuntime(initialTitle = "YouTube Music") {
+function createRuntime(initialTitle = "YouTube Music", documentSeed = null) {
   let timerId = 0;
   const timers = [];
   const context = {
@@ -33,6 +33,9 @@ function createRuntime(initialTitle = "YouTube Music") {
     },
     addEventListener() {},
   };
+  if (documentSeed !== null) {
+    context.crypto = { getRandomValues(words) { words[0] = documentSeed; words[1] = 0; return words; } };
+  }
   context.window = context;
   vm.runInNewContext(source, context);
   context.runImmediateTimers = () => {
@@ -41,6 +44,24 @@ function createRuntime(initialTitle = "YouTube Music") {
   };
   return context;
 }
+
+test("late previous-document lyric response cannot complete the first request after reload", async () => {
+  const old = createRuntime("YouTube Music", 101);
+  const next = createRuntime("YouTube Music", 202);
+  const oldPending = old.window.__ytmFeatures.lyrics({title:"Synthetic old"});
+  const nextPending = next.window.__ytmFeatures.lyrics({title:"Synthetic next"});
+  const oldRequest = JSON.parse(old.document.title.slice("YTMFEATURE:".length));
+  const nextTitle = next.document.title;
+  const nextRequest = JSON.parse(nextTitle.slice("YTMFEATURE:".length));
+  assert.notEqual(oldRequest.id, nextRequest.id);
+  assert.ok(Number.isSafeInteger(nextRequest.id));
+  next.window.__ytmFeatures.receive(oldRequest.id, {ok:true,body:"old synthetic reply"});
+  assert.equal(next.document.title,nextTitle);
+  next.window.__ytmFeatures.receive(nextRequest.id,{ok:true,body:"new synthetic reply"});
+  assert.equal((await nextPending).body,"new synthetic reply");
+  old.window.__ytmFeatures.receive(oldRequest.id,{ok:true,body:"old synthetic reply"});
+  await oldPending;
+});
 
 test("feature requests release the document title after a native response", async () => {
   const context = createRuntime();

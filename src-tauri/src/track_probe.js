@@ -115,7 +115,7 @@
     if (cachedPlayer && cachedPlayer.isConnected === true) {
       return cachedPlayer;
     }
-    const found = document.querySelector(".html5-video-player");
+    const found = document.querySelector("#movie_player") || document.querySelector(".html5-video-player");
     cachedPlayer = found && found.isConnected === true ? found : null;
     return found;
   };
@@ -347,24 +347,40 @@
     };
   };
 
-  const readTrackUrl = () => {
-    const node = queryBarOrDoc([
-      ".title a[href*='watch']",
-      "yt-formatted-string.title a[href*='watch']",
-      "a[href*='watch?v=']",
-      "ytmusic-player-bar .title a[href*='watch']",
-      "a[href^='/watch'][href*='v=']",
-    ]);
-    const href = clean(node && node.getAttribute("href"));
-
-    const trackUrl = absoluteUrl(href);
-    if (trackUrl) {
-      return trackUrl;
-    }
-
-    return location.href.startsWith("https://music.youtube.com/") ? location.href : "";
+  const validVideoId = value => typeof value === "string" && /^[A-Za-z0-9_-]{11}$/.test(value);
+  const videoIdFromUrl = value => {
+    try {
+      const parsed = new URL(value, location.href);
+      const id = parsed.searchParams.get("v");
+      return parsed.origin === "https://music.youtube.com" && parsed.pathname === "/watch" && validVideoId(id) ? id : "";
+    } catch { return ""; }
   };
-
+  const currentPlayerVideoId = () => {
+    try {
+      const player = getPlayerElement();
+      const videoId = player?.getVideoData?.()?.video_id;
+      if (validVideoId(videoId)) return videoId;
+      const responseId = player?.getPlayerResponse?.()?.videoDetails?.videoId;
+      if (validVideoId(responseId)) return responseId;
+    } catch {}
+    return "";
+  };
+  const readTrackUrl = () => {
+    // Never treat an arbitrary watch link from the queue/search/home as the active track.
+    const bar = getPlayerBarElement();
+    const link = bar?.querySelector?.(".title a[href*='watch?v='], .title a[href*='v=']") ||
+      document.querySelector("ytmusic-player-bar .title a[href*='v='], [slot='player-bar'] .title a[href*='v='], ytmusic-miniplayer .title a[href*='v=']");
+    const href = absoluteUrl(clean(link?.getAttribute?.("href")));
+    const linkedId = videoIdFromUrl(href);
+    const liveId = currentPlayerVideoId();
+    if (liveId) {
+      // Keep queue/list context only when the scoped URL belongs to this video.
+      return linkedId === liveId ? href : "https://music.youtube.com/watch?v=" + liveId;
+    }
+    return linkedId ? href : "";
+  };
+  window.__ytmCurrentVideoId = currentPlayerVideoId;
+  
   const readCoverUrl = (mediaSessionTrack) => {
     if (mediaSessionTrack && mediaSessionTrack.cover_url) {
       return mediaSessionTrack.cover_url;
@@ -418,19 +434,25 @@
     const bylineParts = needByline ? splitByline(byline) : { artist: "", album: "" };
     const media = getMediaElement();
     const clock = readClock(media);
+    const trackUrl = readTrackUrl();
 
     return {
       title,
       artist: mediaSessionArtist || bylineParts.artist || null,
       album: (mediaSessionTrack && mediaSessionTrack.album) || bylineParts.album || null,
       playing: readPlaying(media),
-      url: readTrackUrl() || null,
+      url: trackUrl || null,
+      video_id: videoIdFromUrl(trackUrl) || null,
       cover_url: readCoverUrl(mediaSessionTrack) || null,
       elapsed_seconds: clock.position_ms === null ? null : Math.floor(clock.position_ms / 1000),
       duration_seconds: clock.duration_ms === null ? null : Math.ceil(clock.duration_ms / 1000),
       clock,
     };
   };
+
+  // Same raw identity as our published metadata, used by the lyrics renderer.
+  // Read on track transitions only, not on every progress tick.
+  window.__ytmLyricsTrack = readTrack;
 
   const presenceKey = (track) =>
     // elapsed_seconds is intentionally omitted so normal playback progress does not
@@ -441,6 +463,7 @@
       album: track.album,
       playing: track.playing,
       url: track.url,
+      video_id: track.video_id,
       cover_url: track.cover_url,
       duration_seconds: track.duration_seconds,
     });

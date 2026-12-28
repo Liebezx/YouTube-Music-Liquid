@@ -7,7 +7,15 @@
   const features = new Map();
   const requests = new Map();
   const queue = [];
-  let requestId = 0;
+  // A native worker may finish after this document was replaced. Keep IDs
+  // unique across document lifetimes, within JavaScript's safe integer range.
+  let requestId = (() => {
+    try {
+      const words = new Uint32Array(2);
+      window.crypto.getRandomValues(words);
+      return (words[0] & 0xfffff) * 0x100000000 + words[1];
+    } catch { return Math.floor(Math.random() * 2 ** 52); }
+  })();
   let sending = false;
   let config = window.__ytmFeatureConfig && typeof window.__ytmFeatureConfig === "object" ? { ...window.__ytmFeatureConfig } : {};
 
